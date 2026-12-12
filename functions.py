@@ -1392,7 +1392,10 @@ Job Description:
 #
 # Both settings are .env-overridable: OPTIMIZER_MODEL=gpt-4o-mini drops the cost
 # back to ~$2/1000, OPTIMIZER_REASONING_EFFORT=medium buys the 5% revert rate.
-OPTIMIZER_MODEL = os.getenv("OPTIMIZER_MODEL", "gpt-5-mini")
+# gpt-5-mini was shut down 2026-12-11 (API now 404s "model has been
+# deprecated"); gpt-6.1-terra is OpenAI's named replacement. The table above was
+# measured on gpt-5-mini and has not been re-run on terra.
+OPTIMIZER_MODEL = os.getenv("OPTIMIZER_MODEL", "gpt-6.1-terra")
 OPTIMIZER_REASONING_EFFORT = os.getenv("OPTIMIZER_REASONING_EFFORT", "low").strip().lower()
 try:
     OPTIMIZER_TEMPERATURE = float(os.getenv("OPTIMIZER_TEMPERATURE", "0.35"))
