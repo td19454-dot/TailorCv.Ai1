@@ -784,6 +784,8 @@ def _ensure_apply_profile_columns() -> None:
         to_add.append("ADD COLUMN work_experience TEXT")
     if "education_history" not in cols:
         to_add.append("ADD COLUMN education_history TEXT")
+    if "projects" not in cols:
+        to_add.append("ADD COLUMN projects TEXT")
     if to_add:
         with engine.begin() as conn:
             for clause in to_add:
@@ -6216,9 +6218,12 @@ CHROME_STORE_URL = os.getenv(
 
 @app.get("/extension", response_class=HTMLResponse)
 async def extension_page(request: Request):
-    """Logged out: marketing landing. Logged in: the extension setup page, where the
-    user installs it and sets the base resume + template the extension tailors from."""
+    """Logged out: marketing landing. Logged in: the profile — the profile IS the
+    extension's page (Nov 2026): the resume, every answer autofill uses, the
+    install link and the designs it downloads in."""
     user_id = request.session.get("user_id")
+    if user_id:
+        return RedirectResponse(url="/profile", status_code=302)
 
     base_resume = {
         "has_base_resume": False,
@@ -8845,6 +8850,49 @@ async def generate_base_cover_letter(request: Request):
         raise HTTPException(status_code=401, detail="Not logged in")
     filename = await _write_base_cover_letter(user_id)
     return JSONResponse({"success": True, "filename": filename})
+
+
+@app.post("/api/dashboard/base-cover-letter/upload")
+async def upload_base_cover_letter(request: Request):
+    """Store the user's OWN cover letter PDF as the base cover letter — the same
+    file autofill attaches to "Cover Letter" fields, replacing a generated one.
+    Used by first-run setup (/onboarding). Keeps normal CSRF protection."""
+    user_id = request.session.get("user_id")
+    if not user_id:
+        raise HTTPException(status_code=401, detail="Not logged in")
+    form = await request.form()
+    upload = form.get("file")
+    if not getattr(upload, "filename", ""):
+        raise HTTPException(status_code=400, detail="Choose a PDF to upload.")
+    new_path = save_uploaded_pdf(upload)          # rejects anything but .pdf
+    content = await upload.read()
+    if len(content) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="That PDF is over 10 MB — please upload a smaller file.")
+    if not content.startswith(b"%PDF"):
+        raise HTTPException(status_code=400, detail="That file isn't a PDF.")
+    with open(new_path, "wb") as f:
+        f.write(content)
+    # Durable copy, like the base resume's: it must survive a deploy.
+    await asyncio.to_thread(document_store.store_file, new_path)
+
+    db = get_db()
+    try:
+        user = db.query(User).filter(User.id == user_id).first()
+        if not user:
+            os.remove(new_path)
+            raise HTTPException(status_code=401, detail="Not logged in")
+        old_path = user.base_cover_letter_path
+        user.base_cover_letter_path = new_path
+        user.base_cover_letter_filename = (upload.filename or "cover_letter.pdf")[:255]
+        user.base_cover_letter_generated_at = datetime.utcnow()
+        db.commit()
+    finally:
+        db.close()
+    if old_path and old_path != new_path:
+        if os.path.exists(old_path):
+            os.remove(old_path)
+        await asyncio.to_thread(document_store.remove_file, old_path)
+    return JSONResponse({"success": True, "filename": upload.filename})
 
 
 async def _write_base_cover_letter(user_id: int) -> str:
@@ -14561,6 +14609,50 @@ def _template_parsed_to_editor_payload(parsed: dict) -> dict:
     return {"cvData": cv_data, "meta": {}}
 
 
+class _ResumeAIError(Exception):
+    """The model call inside editor_payload_from_resume failed."""
+
+
+async def editor_payload_from_resume(pdf_path: str, resume_text: str) -> dict:
+    """Structured resume data — the Make CV import pipeline, shared with the
+    profile page (routers/profile_page.py) so both read a resume the same way.
+
+    The same AI parse as the template-change feature (each project / job as its
+    own entry), dropped bullets restored, and links recovered from the PDF's
+    annotation layer as the tailoring pipeline does: PDFs hide most project /
+    certification URLs behind clickable anchor text the extracted text lacks.
+    Raises _ResumeAIError when the model call fails; link recovery failing only
+    loses links.
+    """
+    prompt = create_prompt(resume_text, "")
+    try:
+        response_string = await get_resume_response(prompt)
+    except Exception as exc:
+        logger.exception("AI generation failed")
+        raise _ResumeAIError(str(exc)) from exc
+
+    parsed = parse_ai_json_response(response_string)
+    parsed = restore_dropped_bullets(parsed, resume_text)
+
+    try:
+        normalized_text = normalize_links(resume_text)
+        (extracted_links, extracted_pub_links, mapped_links,
+         project_link_map) = await asyncio.gather(
+            asyncio.to_thread(extract_project_links, normalized_text),
+            asyncio.to_thread(extract_publication_links, normalized_text),
+            asyncio.to_thread(map_project_demo_links, normalized_text),
+            asyncio.to_thread(extract_project_link_map, normalized_text),
+        )
+        parsed = await _recover_project_and_publication_links(
+            parsed, pdf_path, project_link_map, extracted_links,
+            extracted_pub_links, mapped_links,
+        )
+        await _recover_contact_and_section_links(parsed, pdf_path)
+    except Exception:
+        logger.exception("Link recovery failed during CV import; continuing without it")
+    return _template_parsed_to_editor_payload(parsed)
+
+
 @app.post("/api/extract-cv-from-pdf")
 @app.post("/api/extract-cv-from-pdf/")
 @app.post("/extract-cv-from-pdf")
@@ -14590,39 +14682,10 @@ async def extract_cv_from_pdf(request: Request, file: UploadFile = File(...)):
         if not resume_text or not resume_text.strip():
             raise HTTPException(status_code=400, detail="No extractable text found in this PDF.")
 
-        # Use the same AI parsing path as the template-change feature for accurate,
-        # fully-structured output (each project / experience as a separate entry).
-        prompt = create_prompt(resume_text, "")
         try:
-            response_string = await get_resume_response(prompt)
-        except Exception as exc:
-            logger.exception("AI generation failed")
-            raise HTTPException(status_code=500, detail=user_error_detail(exc, "We couldn't extract your CV details this time. Please try again."))
-
-        parsed = parse_ai_json_response(response_string)
-        parsed = restore_dropped_bullets(parsed, resume_text)
-
-        # Recover links exactly as the tailoring pipeline does. Without this the
-        # builder only kept whatever URLs the model happened to copy out of the
-        # extracted text, and PDFs hide most project / certification URLs behind
-        # clickable anchor text that only the annotation layer contains.
-        try:
-            normalized_text = normalize_links(resume_text)
-            (extracted_links, extracted_pub_links, mapped_links,
-             project_link_map) = await asyncio.gather(
-                asyncio.to_thread(extract_project_links, normalized_text),
-                asyncio.to_thread(extract_publication_links, normalized_text),
-                asyncio.to_thread(map_project_demo_links, normalized_text),
-                asyncio.to_thread(extract_project_link_map, normalized_text),
-            )
-            parsed = await _recover_project_and_publication_links(
-                parsed, file_path, project_link_map, extracted_links,
-                extracted_pub_links, mapped_links,
-            )
-            await _recover_contact_and_section_links(parsed, file_path)
-        except Exception:
-            logger.exception("Link recovery failed during CV import; continuing without it")
-        return _template_parsed_to_editor_payload(parsed)
+            return await editor_payload_from_resume(file_path, resume_text)
+        except _ResumeAIError as exc:
+            raise HTTPException(status_code=500, detail=user_error_detail(exc.__cause__ or exc, "We couldn't extract your CV details this time. Please try again."))
     except HTTPException:
         raise
     except Exception as exc:
