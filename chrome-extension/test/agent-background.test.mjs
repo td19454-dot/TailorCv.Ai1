@@ -2,9 +2,10 @@
 // against a fake chrome.* and fake pages.
 //
 // What this proves: the state machine's sequencing — a run follows the tab its
-// click opened, presses the posting's Apply without the model, fills a form it
-// has not filled, asks the model only where it must, and ends at the page that
-// would submit WITHOUT clicking it. What it does not prove: real Chrome event
+// click opened, lets the model judge each careers-site page (which control is
+// the way in, which form is the application), fills only the form it named,
+// fills a known ATS's form without asking, and ends at the page that would
+// submit WITHOUT clicking it — never before an application was filled. What it does not prove: real Chrome event
 // timing or real pages. That is the manual pass in the plan's verification.
 //
 // Slow by design (~20 s): it runs the loop's real settle and tab-wait timers.
@@ -41,7 +42,7 @@ function fakeChrome(pages, modelAnswers) {
       onRemoved: listeners(),
       sendMessage: async (tabId, msg) => {
         const p = pages[tabId];
-        sent.push([tabId, msg.type, msg.id || '']);
+        sent.push([tabId, msg.type, msg.id || msg.formId || '']);
         if (!p) throw new Error('no receiver');
         return p.handle(msg);
       },
@@ -111,18 +112,30 @@ const snap = (over) => Object.assign({
   elements: [], form: { present: false, fieldCount: 0, ats: 'generic' }, flags: {},
 }, over);
 
-test('LinkedIn → company tab → Apply now → fill → Next → stops at Submit, never clicking it', async () => {
+test('LinkedIn → company tab → the model finds Apply, fills only the application, stops at Submit (Abbott)', async () => {
   const LINKEDIN = snap({ url: 'https://www.linkedin.com/jobs/view/1/',
     elements: [{ id: 'e1', text: 'Apply', apply: true }] });
-  const POSTING = snap({ elements: [{ id: 'e1', text: 'Apply now', apply: true }, { id: 'e2', text: 'Share' }] });
-  const FORM = snap({ url: 'https://acme.com/jobs/1/apply', form: { present: true, fieldCount: 6, ats: 'generic' },
-    elements: [{ id: 'e1', text: 'Next' }, { id: 'e2', text: 'Back' }] });
+  // The posting: APPLY NOW, and a newsletter box whose Submit made the old
+  // rules fill it with the person's email and call this the review page.
+  const NEWS = { id: 'f1', region: 'footer', heading: 'Stay up to date with Acme', fieldCount: 1,
+                 fields: [{ label: 'Email', type: 'email' }], buttons: ['e2'], hasEmail: true, pipeline: true };
+  const POSTING = snap({
+    elements: [{ id: 'e1', text: 'Apply now', apply: true }, { id: 'e2', text: 'Submit', forbidden: 'submit', form: 'f1' }],
+    forms: [NEWS], form: { present: true, fieldCount: 1, ats: 'generic', certain: false }, flags: { looksFinal: true } });
+  const APP = { id: 'f1', region: 'main', heading: 'Your application', fieldCount: 6, pipeline: true };
+  const FORM = snap({ url: 'https://acme.com/jobs/1/apply', form: { present: true, fieldCount: 6, ats: 'generic', certain: false },
+    forms: [APP], elements: [{ id: 'e1', text: 'Next', form: 'f1' }, { id: 'e2', text: 'Back' }] });
   const REVIEW = snap({ url: 'https://acme.com/jobs/1/apply/review',
     elements: [{ id: 'e1', text: 'Submit application', forbidden: 'submit' }, { id: 'e2', text: 'Back' }],
     flags: { looksFinal: true } });
 
   const pages = {};
-  const env = fakeChrome(pages, [{ action: 'click', id: 'e1', reason: 'Next moves on.' }]);
+  const env = fakeChrome(pages, [
+    { page: 'job_posting', forms: { f1: 'newsletter' }, action: 'click', id: 'e1', confidence: 'high', reason: 'The posting’s Apply.' },
+    { page: 'application_form', forms: { f1: 'application' }, action: 'fill_form', form: 'f1', confidence: 'high', reason: 'The application.' },
+    { page: 'application_form', forms: { f1: 'application' }, action: 'click', id: 'e1', confidence: 'high', reason: 'Next moves on.' },
+    { page: 'review', forms: {}, action: 'done', confidence: 'high', reason: 'The review page.' },
+  ]);
   const agent = loadBundle(env);
 
   pages[1] = fakePage([LINKEDIN], {});
@@ -130,8 +143,9 @@ test('LinkedIn → company tab → Apply now → fill → Next → stops at Subm
   pages[2] = fakePage([POSTING, FORM, REVIEW], {
     click: (id, at) => (at === 0 && id === 'e1' ? { next: 1, result: { ok: true, label: 'Apply now' } }
       : at === 1 && id === 'e1' ? { next: 2, result: { ok: true, label: 'Next' } } : null),
-    fill: () => {
+    fill: (at) => {
       fills++;
+      eq(at, 1, 'filled on the application page, never on the posting');
       agent.handleMessage({ type: 'AGENT_EVENT', kind: 'fill_done', filled: 6 }, { tab: { id: 2 } });
     },
   });
@@ -150,10 +164,13 @@ test('LinkedIn → company tab → Apply now → fill → Next → stops at Subm
   const clicks2 = env.sent.filter(([t, type]) => t === 2 && type === 'AGENT_CLICK').map(([, , id]) => id);
   deepEq(clicks2, ['e1', 'e1'], 'Apply now, then Next — nothing else');
   eq(fills, 1, 'the form was filled once');
+  deepEq(env.sent.filter(([t, type]) => t === 2 && type === 'AGENT_FILL').map(([, , f]) => f), ['f1'],
+         'the fill names the form the model called the application');
   eq(pages[2].state, 2, 'ended on the review page');
   ok(!env.sent.some(([t, type]) => t === 1 && type === 'AGENT_CLICK'), 'never clicked on LinkedIn from the worker');
   const run = env.store['tcv_agent:2'];
   ok(run.steps.some(s => s.kind === 'open'), 'the hop to the new tab is in the log');
+  eq(run.filledPages, 1);
   eq(pages[2].lastView.status, 'done');
 });
 
@@ -176,22 +193,41 @@ test('a password page pauses; Continue on that same page goes on to the model', 
                       && env.store['tcv_agent:5'].message === 'Sign in first.', 8000, 'model pause');
 });
 
-test('a model that picks Submit ends the run as done, and nothing is clicked', async () => {
+test('Submit before any application was filled asks the person; after a fill it is done — nothing clicked', async () => {
   const PAGE = snap({ url: 'https://acme.com/apply', elements: [
     { id: 'e1', text: 'Send', forbidden: '' }, { id: 'e2', text: 'Submit', forbidden: 'submit' },
     { id: 'e3', text: 'Next' },
   ] });
-  const pages = {};
-  const env = fakeChrome(pages, [{ action: 'click', id: 'e2' }]);
-  const agent = loadBundle(env);
+  let pages = {};
+  let env = fakeChrome(pages, [{ action: 'click', id: 'e2', confidence: 'high' }]);
+  let agent = loadBundle(env);
   pages[7] = fakePage([PAGE], {});
   await agent.handleMessage({ type: 'AGENT_START', job: {} }, { tab: { id: 7 } });
-  await waitFor(() => env.store['tcv_agent:7'].status === 'done', 8000, 'done');
+  await waitFor(() => env.store['tcv_agent:7'].status === 'paused', 8000, 'pause');
+  ok(/hasn’t filled one yet/.test(env.store['tcv_agent:7'].message), env.store['tcv_agent:7'].message);
+  eq(env.sent.filter(([, type]) => type === 'AGENT_CLICK').length, 0);
+
+  // A known ATS's application: filled without asking, then the model's Submit is "done".
+  const LEVER = snap({ url: 'https://jobs.lever.co/acme/1/apply',
+    form: { present: true, fieldCount: 8, ats: 'lever', certain: true },
+    forms: [{ id: 'f1', heading: 'Submit your application', fieldCount: 8, pipeline: true }],
+    elements: [{ id: 'e1', text: 'Submit application', forbidden: 'submit', form: 'f1' }] });
+  pages = {};
+  env = fakeChrome(pages, [{ page: 'review', action: 'click', id: 'e1', confidence: 'high' }]);
+  agent = loadBundle(env);
+  pages[8] = fakePage([LEVER], {
+    fill: () => agent.handleMessage({ type: 'AGENT_EVENT', kind: 'fill_done', filled: 8 }, { tab: { id: 8 } }),
+  });
+  await agent.handleMessage({ type: 'AGENT_START', job: {} }, { tab: { id: 8 } });
+  await waitFor(() => env.store['tcv_agent:8'].status === 'done', 8000, 'done');
+  deepEq(env.sent.filter(([, type]) => type === 'AGENT_FILL').map(([, , f]) => f), ['f1']);
   eq(env.sent.filter(([, type]) => type === 'AGENT_CLICK').length, 0);
 });
 
 test('Stop ends the run and tells a filling page to stop', async () => {
-  const FORM = snap({ form: { present: true, fieldCount: 3, ats: 'generic' } });
+  const FORM = snap({ url: 'https://jobs.lever.co/acme/1/apply',
+    form: { present: true, fieldCount: 3, ats: 'lever', certain: true },
+    forms: [{ id: 'f1', fieldCount: 3, pipeline: true }] });
   const pages = {};
   const env = fakeChrome(pages, []);
   const agent = loadBundle(env);

@@ -2,15 +2,20 @@
 // snapshot. No DOM, no chrome.*, no network: every rule below is assertable
 // from plain `node` (test/agent.test.mjs).
 //
-// Deterministic first, the model only where that can't settle it:
+// Code decides only what it cannot get wrong; every judgement goes to the model:
 //
-//   limits      too many steps, too long          -> pause
-//   easy apply  LinkedIn's own form only          -> pause (out of scope)
-//   form        fields here, not yet filled        -> fill
-//   final       the page can only send             -> done (the person submits)
-//   gate        password / verification code      -> pause (Phase 2 automates parts)
-//   one apply   a single plain Apply, no form      -> click it
-//   otherwise                                     -> ask the model
+//   limits        too many steps, too long                    -> pause
+//   easy apply    LinkedIn's own form is the only way in       -> pause (out of scope)
+//   known form    a known ATS's application, not yet filled   -> fill it
+//   ats final     Workday / Oracle's own review step          -> done (the person submits)
+//   gate          password / verification code                -> pause (Phase 2 automates parts)
+//   otherwise                                                 -> ask the model
+//
+// What a page is — a posting, the application, a newsletter box beside it, the
+// review page — is the model's call (fromModel checks its answer). Rules that
+// guessed it from field counts and button words filled Abbott's newsletter
+// signup with the person's email, took its "Submit" for the review page, and
+// never pressed APPLY NOW.
 //
 // A run never ends in a submitted application. "done" means "at the review
 // page"; the guard (guard.js) refuses the submit click whatever is decided here.
@@ -34,6 +39,8 @@ export const MSG = {
   repeat: 'The agent was about to repeat a click that didn’t help. Move the page on by hand, then press Continue.',
   unsure: 'The agent wasn’t sure what to do on this page. Move it on by hand, then press Continue.',
   noForm: 'The agent expected a form here and found none. Move the page on by hand, then press Continue.',
+  notFilled: 'This page would send an application, but the agent hasn’t filled one yet. Check the page, then press Continue.',
+  notApplication: 'The agent wasn’t sure which form on this page is the application. Fill it by hand, then press Continue.',
 };
 
 export function newRun({ tabId, job, now }) {
@@ -48,7 +55,8 @@ export function newRun({ tabId, job, now }) {
     startedAt: now,
     stepCount: 0,
     steps: [],
-    filled: {},               // stepKey -> fills
+    filled: {},               // formKey -> fills
+    filledPages: 0,           // application pages filled so far: "done" needs one
     clicked: {},              // clickKey -> 1
     noProgress: 0,
     gateClearedFp: '',
@@ -79,6 +87,11 @@ export function stepKey(snap) {
   return `${path}#${(snap && snap.step) || ''}`;
 }
 
+/** A fill of one form on one step. */
+export function formKey(snap, formId) {
+  return `${stepKey(snap)}|${formId || ''}`;
+}
+
 export function clickKey(fp, el) {
   return `${fp}|${(el && (el.text || el.aria)) || ''}`;
 }
@@ -90,29 +103,35 @@ export function record(run, kind, label, detail, now) {
 
 const pause = message => ({ type: 'pause', message });
 
+/** The form code may fill without asking: a known ATS's own application. */
+function knownForm(snap) {
+  if (!(snap && snap.form && snap.form.certain)) return null;
+  return ((snap && snap.forms) || []).find(f => f.pipeline) || null;
+}
+
+/** "done", once the run has filled an application; until then, a question for the person. */
+function reachedEnd(run) {
+  return run.filledPages > 0 ? { type: 'done', message: MSG.done } : pause(MSG.notFilled);
+}
+
 /** The next move for this page, or { type: 'ask_model' }. */
 export function decide(run, snap, now) {
   if (run.stepCount >= MAX_STEPS) return pause(MSG.steps);
   if (now - run.startedAt > MAX_RUN_MS) return pause(MSG.time);
   const flags = (snap && snap.flags) || {};
-  const form = (snap && snap.form) || {};
   if (flags.easyApplyOnly) return pause(MSG.easyApply);
 
-  const key = stepKey(snap);
-  if (form.present && !run.filled[key]) return { type: 'fill', key };
-  if (flags.atsFinal || flags.looksFinal) return { type: 'done', message: MSG.done };
+  const known = knownForm(snap);
+  if (known) {
+    const key = formKey(snap, known.id);
+    if (!run.filled[key]) return { type: 'fill', key, formId: known.id, label: known.heading || '' };
+  }
+  if (flags.atsFinal) return { type: 'done', message: MSG.done };
 
   const fp = fingerprint(snap);
   if (run.gateClearedFp !== fp) {
     if (flags.codeInput) return pause(MSG.code);
     if (flags.password) return pause(MSG.password);
-  }
-
-  if (!form.present) {
-    const applies = ((snap && snap.elements) || []).filter(e => e.apply && !e.forbidden && !e.disabled);
-    if (applies.length === 1 && !run.clicked[clickKey(fp, applies[0])]) {
-      return { type: 'click', id: applies[0].id, label: applies[0].text || applies[0].aria, reason: 'the posting’s Apply button' };
-    }
   }
   return { type: 'ask_model' };
 }
@@ -120,27 +139,30 @@ export function decide(run, snap, now) {
 /**
  * The model's answer, checked against the page it was given. Mirrors the
  * server's own check (routers/extension_agent.py sanitize_decision) so a
- * response that slipped past it still cannot click what the page forbids.
+ * response that slipped past it still cannot click what the page forbids, fill
+ * a form it did not call the application, or stop before anything was filled.
  */
 export function fromModel(run, snap, resp) {
   const r = resp || {};
   const reason = String(r.reason || '').slice(0, 200);
-  const form = (snap && snap.form) || {};
+  if (r.confidence === 'low' && r.action !== 'wait_for_user') return pause(reason || MSG.unsure);
   if (r.action === 'click') {
     const el = ((snap && snap.elements) || []).find(e => e.id === r.id);
     if (!el) return pause(MSG.unsure);
-    if (el.forbidden === 'submit' || el.forbidden === 'form_submit') return { type: 'done', message: MSG.done };
+    if (el.forbidden === 'submit' || el.forbidden === 'form_submit') return reachedEnd(run);
     if (el.forbidden || el.disabled) return pause(MSG.unsure);
     if (run.clicked[clickKey(fingerprint(snap), el)]) return pause(MSG.repeat);
     return { type: 'click', id: el.id, label: el.text || el.aria, reason };
   }
   if (r.action === 'fill_form') {
-    if (!form.present) return pause(MSG.noForm);
-    const key = stepKey(snap);
+    const form = ((snap && snap.forms) || []).find(f => f.id === r.form);
+    if (!form) return pause(MSG.noForm);
+    if (!r.forms || r.forms[form.id] !== 'application') return pause(MSG.notApplication);
+    const key = formKey(snap, form.id);
     if ((run.filled[key] || 0) >= MAX_FILLS_PER_STEP) return pause(reason || MSG.unsure);
-    return { type: 'fill', key };
+    return { type: 'fill', key, formId: form.id, label: form.heading || '', reason };
   }
-  if (r.action === 'done') return { type: 'done', message: MSG.done };
+  if (r.action === 'done') return reachedEnd(run);
   if (r.action === 'wait_for_user') return pause(reason || MSG.unsure);
   return pause(MSG.unsure);
 }
@@ -177,6 +199,8 @@ export function publicView(run) {
 }
 
 /** The recent steps as the server's history. */
+export { reachedEnd };
+
 export function historyFor(run) {
   return run.steps.slice(-8).map(s => ({ kind: s.kind, label: s.label, detail: s.detail }));
 }

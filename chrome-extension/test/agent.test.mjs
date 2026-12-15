@@ -12,7 +12,7 @@ import { JSDOM } from 'jsdom';
 import { test, run, ok, notOk, eq, deepEq } from './harness.mjs';
 import { isForbiddenClick, looksFinal } from '../src/agent/guard.js';
 import { findApplyTarget, easyApplyOnly, unwrapRedirect, applyCandidates } from '../src/agent/apply.js';
-import { snapshot, resolve } from '../src/agent/snapshot.js';
+import { snapshot, resolve, formRoot } from '../src/agent/snapshot.js';
 import { click } from '../src/agent/act.js';
 import * as P from '../src/agent/policy.js';
 
@@ -203,6 +203,73 @@ test('snapshot: external links report their host, through the redirector', () =>
   ok(snap.elements[0].external);
 });
 
+// The page that started this: a posting with APPLY NOW, and an email box for
+// "updates" with its own Submit. Filled as the application, and its Submit
+// taken for the review page, by the rules that ran before the model.
+const ABBOTT_POSTING = `
+  <header><nav><a href="/">Home</a><a href="/careers">Careers</a></nav></header>
+  <main>
+    <h1>AI Engineer</h1>
+    <button>Save job</button>
+    <a href="https://abbott.wd5.myworkdayjobs.com/abbottcareers/job/Mumbai/AI-Engineer/apply">Apply now</a>
+    <p>For years, Abbott's medical device businesses have offered technologies that are faster.</p>
+  </main>
+  <section class="signup">
+    <h2>Stay up to date with Abbott</h2>
+    <form><label for="em">Email address</label><input id="em" type="email" required>
+      <button type="submit">Submit</button></form>
+  </section>
+  <footer><a href="/privacy">Privacy</a></footer>`;
+
+test('snapshot: each form is described by its words, fields and buttons (Abbott)', () => {
+  const doc = page(ABBOTT_POSTING, 'https://www.jobs.abbott/us/en/job/31112887/AI-Engineer');
+  const snap = snapshot(doc, { pipelineRoot: doc.querySelector('form') });
+  eq(snap.forms.length, 1);
+  const f = snap.forms[0];
+  eq(f.id, 'f1');
+  eq(f.heading, 'Stay up to date with Abbott');
+  deepEq(f.fields, [{ label: 'Email address', type: 'email', required: true }]);
+  ok(f.hasEmail && !f.hasFile && !f.hasPassword);
+  ok(f.pipeline, 'the form autofill would have filled is marked');
+  const submit = snap.elements.find(e => e.text === 'Submit');
+  eq(submit.form, 'f1');
+  eq(submit.forbidden, 'submit');
+  deepEq(f.buttons, [submit.id]);
+  eq(snap.elements.find(e => e.text === 'Apply now').form, '', 'Apply is not part of the newsletter');
+  eq(formRoot('f1'), doc.querySelector('form'));
+  eq(formRoot('f9'), null);
+});
+
+test('snapshot: an application built from divs stays one form; the footer signup is another', () => {
+  const doc = page(`
+    <main><div id="app">
+      <section><h2>Personal details</h2><input aria-label="First name"><input aria-label="Phone" type="tel"></section>
+      <section><h2>Experience</h2><textarea aria-label="Summary"></textarea></section>
+      <button>Next</button>
+    </div></main>
+    <footer><form><input type="email" placeholder="Your email"><button>Sign up</button></form></footer>`,
+  'https://careers.acme.com/apply/7');
+  const snap = snapshot(doc, { pipelineRoot: doc.getElementById('app') });
+  eq(snap.forms.length, 2);
+  eq(snap.forms[0].fieldCount, 3, 'both sections in one form');
+  eq(snap.forms[0].region, 'main');
+  eq(snap.forms[1].region, 'footer');
+  eq(snap.forms[1].fields[0].label, 'Your email');
+  eq(snap.elements.find(e => e.text === 'Next').form, 'f1');
+  eq(snap.elements.find(e => e.text === 'Sign up').form, 'f2');
+});
+
+test('snapshot: loose fields are described by what holds them, not the whole page', () => {
+  const doc = page(`<h1>Careers at Acme</h1><p>Lots of page words.</p>
+    <div id="box"><h3>Get job alerts</h3><input type="email" aria-label="Email"><button>Notify me</button></div>`,
+  'https://careers.acme.com/');
+  const snap = snapshot(doc);
+  eq(snap.forms.length, 1);
+  eq(snap.forms[0].heading, 'Get job alerts');
+  notOk(snap.forms[0].text.includes('Lots of page words'));
+  eq(formRoot('f1'), doc.getElementById('box'));
+});
+
 // ── click ────────────────────────────────────────────────────────────────
 
 test('click: presses an allowed button', () => {
@@ -261,16 +328,34 @@ function snapOf(over) {
 }
 const runOf = () => P.newRun({ tabId: 1, job: { role: 'Engineer' }, now: NOW });
 
-test('policy: a form not yet filled on this step is filled first — even on a final page', () => {
-  const snap = snapOf({ form: { present: true, fieldCount: 8 }, flags: { looksFinal: true } });
-  eq(P.decide(runOf(), snap, NOW).type, 'fill');
+const APP_FORM = { id: 'f1', heading: 'Your application', pipeline: true, fieldCount: 8 };
+const NEWSLETTER_FORM = { id: 'f2', heading: 'Stay up to date', region: 'footer', fieldCount: 1 };
+
+test('policy: a known ATS\'s application is filled without the model, once', () => {
+  const run = runOf();
+  const snap = snapOf({ url: 'https://jobs.lever.co/acme/1/apply',
+    form: { present: true, fieldCount: 8, ats: 'lever', certain: true }, forms: [APP_FORM] });
+  const move = P.decide(run, snap, NOW);
+  eq(move.type, 'fill');
+  eq(move.formId, 'f1');
+  run.filled[move.key] = 1;
+  eq(P.decide(run, snap, NOW).type, 'ask_model', 'after the fill, where the page stands is the model\'s call');
 });
 
-test('policy: once filled, a final page is done', () => {
-  const run = runOf();
-  const snap = snapOf({ form: { present: true, fieldCount: 8 }, flags: { looksFinal: true } });
-  run.filled[P.stepKey(snap)] = 1;
-  eq(P.decide(run, snap, NOW).type, 'done');
+test('policy: a careers site\'s own form is never filled on a guess (Abbott)', () => {
+  // The posting has an email box for updates. It counts as "a form present";
+  // only the model may say it is not the application.
+  const snap = snapOf({ url: 'https://www.jobs.abbott/us/en/job/31112887/AI-Engineer',
+    form: { present: true, fieldCount: 1, ats: 'generic', certain: false },
+    forms: [Object.assign({}, NEWSLETTER_FORM, { pipeline: true })],
+    elements: [{ id: 'e1', text: 'APPLY NOW', apply: true }, { id: 'e2', text: 'Submit', forbidden: 'submit', form: 'f2' }],
+    flags: { looksFinal: true } });
+  eq(P.decide(runOf(), snap, NOW).type, 'ask_model');
+});
+
+test('policy: a final-looking page is not "done" by rule; the ATS\'s own review step is', () => {
+  eq(P.decide(runOf(), snapOf({ flags: { looksFinal: true } }), NOW).type, 'ask_model');
+  eq(P.decide(runOf(), snapOf({ flags: { atsFinal: true } }), NOW).type, 'done');
 });
 
 test('policy: Workday steps on one URL are different steps', () => {
@@ -279,29 +364,11 @@ test('policy: Workday steps on one URL are different steps', () => {
   notOk(P.stepKey(a) === P.stepKey(b));
 });
 
-test('policy: a single plain Apply on a page with no form is clicked without the model', () => {
-  const snap = snapOf({ elements: [
-    { id: 'e1', text: 'Apply now', apply: true },
-    { id: 'e2', text: 'Share' },
-  ] });
-  const move = P.decide(runOf(), snap, NOW);
-  eq(move.type, 'click');
-  eq(move.id, 'e1');
-});
-
-test('policy: two Apply candidates go to the model', () => {
-  const snap = snapOf({ elements: [
-    { id: 'e1', text: 'Apply', apply: true },
-    { id: 'e2', text: 'Apply now', apply: true },
-  ] });
-  eq(P.decide(runOf(), snap, NOW).type, 'ask_model');
-});
-
-test('policy: an Apply already clicked on this same page is not clicked again', () => {
-  const run = runOf();
-  const snap = snapOf({ elements: [{ id: 'e1', text: 'Apply now', apply: true }] });
-  run.clicked[P.clickKey(P.fingerprint(snap), { text: 'Apply now' })] = 1;
-  eq(P.decide(run, snap, NOW).type, 'ask_model');
+test('policy: which control is the way in is the model\'s call, one Apply or several', () => {
+  eq(P.decide(runOf(), snapOf({ elements: [{ id: 'e1', text: 'Apply now', apply: true }] }), NOW).type, 'ask_model');
+  eq(P.decide(runOf(), snapOf({ elements: [
+    { id: 'e1', text: 'Apply', apply: true }, { id: 'e2', text: 'Apply now', apply: true },
+  ] }), NOW).type, 'ask_model');
 });
 
 test('policy: password and code boxes pause; Continue on that same page lets it through', () => {
@@ -332,8 +399,9 @@ test('policy: the model\'s click is checked against the page', () => {
     { id: 'e2', text: 'Submit application', forbidden: 'submit' },
     { id: 'e3', text: 'Sign out', forbidden: 'danger' },
   ] });
+  const filled = () => Object.assign(runOf(), { filledPages: 1 });
   eq(P.fromModel(runOf(), snap, { action: 'click', id: 'e1' }).type, 'click');
-  eq(P.fromModel(runOf(), snap, { action: 'click', id: 'e2' }).type, 'done', 'submit becomes done');
+  eq(P.fromModel(filled(), snap, { action: 'click', id: 'e2' }).type, 'done', 'submit becomes done');
   eq(P.fromModel(runOf(), snap, { action: 'click', id: 'e3' }).type, 'pause');
   eq(P.fromModel(runOf(), snap, { action: 'click', id: 'e9' }).type, 'pause', 'unknown id');
   eq(P.fromModel(runOf(), snap, { action: 'launch_rockets' }).type, 'pause');
@@ -349,13 +417,37 @@ test('policy: the model never repeats a click that changed nothing', () => {
   eq(move.message, P.MSG.repeat);
 });
 
-test('policy: fill_form only with a form, and at most twice per step', () => {
+test('policy: nothing is "done" before an application page was filled', () => {
+  // Abbott: the newsletter's Submit, chosen or declared final, on the posting.
+  const snap = snapOf({ elements: [{ id: 'e2', text: 'Submit', forbidden: 'submit', form: 'f2' }] });
+  for (const resp of [{ action: 'click', id: 'e2' }, { action: 'done', page: 'review' }]) {
+    const move = P.fromModel(runOf(), snap, resp);
+    eq(move.type, 'pause');
+    eq(move.message, P.MSG.notFilled);
+  }
+  eq(P.fromModel(Object.assign(runOf(), { filledPages: 1 }), snap, { action: 'done' }).type, 'done');
+});
+
+test('policy: fill_form fills only a listed form the model called the application, at most twice', () => {
   const run = runOf();
-  eq(P.fromModel(run, snapOf(), { action: 'fill_form' }).type, 'pause');
-  const snap = snapOf({ form: { present: true } });
-  eq(P.fromModel(run, snap, { action: 'fill_form' }).type, 'fill');
-  run.filled[P.stepKey(snap)] = P.MAX_FILLS_PER_STEP;
-  eq(P.fromModel(run, snap, { action: 'fill_form' }).type, 'pause');
+  const snap = snapOf({ forms: [APP_FORM, NEWSLETTER_FORM] });
+  const labels = { f1: 'application', f2: 'newsletter' };
+  eq(P.fromModel(run, snapOf(), { action: 'fill_form', form: 'f1', forms: labels }).message, P.MSG.noForm);
+  eq(P.fromModel(run, snap, { action: 'fill_form', form: 'f9', forms: labels }).type, 'pause');
+  eq(P.fromModel(run, snap, { action: 'fill_form', form: 'f2', forms: labels }).message, P.MSG.notApplication);
+  eq(P.fromModel(run, snap, { action: 'fill_form', form: 'f1' }).message, P.MSG.notApplication, 'unlabelled');
+  const move = P.fromModel(run, snap, { action: 'fill_form', form: 'f1', forms: labels });
+  eq(move.type, 'fill');
+  eq(move.formId, 'f1');
+  run.filled[move.key] = P.MAX_FILLS_PER_STEP;
+  eq(P.fromModel(run, snap, { action: 'fill_form', form: 'f1', forms: labels }).type, 'pause');
+});
+
+test('policy: a low-confidence answer asks the person instead', () => {
+  const snap = snapOf({ elements: [{ id: 'e1', text: 'Apply now', apply: true }] });
+  const move = P.fromModel(runOf(), snap, { action: 'click', id: 'e1', confidence: 'low', reason: 'Two ways to apply here.' });
+  eq(move.type, 'pause');
+  eq(move.message, 'Two ways to apply here.');
 });
 
 test('policy: a click that changes nothing twice in a row is stuck', () => {

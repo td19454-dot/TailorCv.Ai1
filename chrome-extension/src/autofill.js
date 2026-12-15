@@ -15,7 +15,7 @@ import '../../auto_apply/field_probe.js';
 
 import {
   findForm, isApplicationPage, describeFields, detectAts, reprobe, diagnose, looksLikeApplyUrl,
-  isNodeVisible,
+  isNodeVisible, useFormRoot,
 } from './autofill/discover.js';
 import { decide, summarize, fieldsForServer, ASK, FILL, SUGGEST, PROFILE, DOCUMENT, SKIP }
   from './autofill/plan.js';
@@ -28,7 +28,7 @@ import { press } from './autofill/tiles.js';
 import * as ui from './autofill/ui.js';
 import { capturePageStructure } from './autofill/capture.js';
 import * as match from './autofill/match.js';
-import { snapshot as agentSnapshot } from './agent/snapshot.js';
+import { snapshot as agentSnapshot, formRoot as agentFormRoot } from './agent/snapshot.js';
 import { click as agentClick } from './agent/act.js';
 import * as agentGuard from './agent/guard.js';
 import { findApplyTarget, easyApplyOnly, controlName } from './agent/apply.js';
@@ -190,6 +190,8 @@ if (!globalThis.__tcvAutofill) {
     // the posting's Apply finder shared with the manual Start button.
     agent: {
       snapshot: agentSnapshot,
+      formRoot: agentFormRoot,
+      useFormRoot,
       click: agentClick,
       guard: agentGuard,
       findApplyTarget,

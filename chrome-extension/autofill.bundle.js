@@ -2032,6 +2032,8 @@ what when where which who will with would you your now future
   function findForm(doc) {
     const d = doc || globalThis.document;
     if (!d || !probe()) return null;
+    const chosen = chosenForm(d);
+    if (chosen) return chosen;
     const resumeStep = workdayResumeStep(d);
     if (resumeStep) return resumeStep;
     const seen = /* @__PURE__ */ new Set();
@@ -2070,6 +2072,32 @@ what when where which who will with would you your now future
       ats: detectAts(url),
       url,
       isForm: best.score >= MIN_CONFIDENT_SCORE || APPLY_URL_RE.test(url)
+    };
+  }
+  var chosenRoot = null;
+  function docUrl(d) {
+    return d && d.defaultView && d.defaultView.location && d.defaultView.location.href || "";
+  }
+  function useFormRoot(el) {
+    chosenRoot = el && el.ownerDocument ? { el, url: docUrl(el.ownerDocument) } : null;
+  }
+  function chosenForm(d) {
+    if (!chosenRoot) return null;
+    const { el, url } = chosenRoot;
+    if (!el.isConnected || el.ownerDocument !== d || docUrl(d) !== url) {
+      chosenRoot = null;
+      return null;
+    }
+    const { elements, opaqueHosts } = probe().fillableIn(el);
+    return {
+      root: el,
+      score: MIN_CONFIDENT_SCORE,
+      fields: elements.filter(isVisible),
+      opaqueHosts,
+      ats: detectAts(url),
+      url,
+      isForm: true,
+      chosen: true
     };
   }
   function workdayResumeStep(d) {
@@ -9571,7 +9599,12 @@ ${lists.join("\n")}` : "");
   var DIALOG = 'dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"]';
   var SIGN_IN = /\b(sign\s*in|log\s*in|create\s+(an\s+|your\s+)?account|sign\s*up|register)\b/i;
   var CODE_HINT = /\b(otp|one[\s-]?time|verification\s+code|security\s+code|passcode|enter\s+(the\s+)?code)\b/i;
+  var FILLABLE2 = 'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="image"]):not([type="reset"]), select, textarea';
+  var LANDMARK = 'dialog, [role="dialog"], [role="search"], aside, footer, header, nav, section, article, main';
+  var MAX_FORMS = 8;
+  var MAX_FORM_FIELDS = 12;
   var registry = /* @__PURE__ */ new Map();
+  var formRegistry = /* @__PURE__ */ new Map();
   function clip(s, n) {
     const t = String(s || "").replace(/\s+/g, " ").trim();
     return t.length > n ? t.slice(0, n - 1) + "\u2026" : t;
@@ -9642,10 +9675,128 @@ ${lists.join("\n")}` : "");
     const singles = visibleInputs(doc, 'input[maxlength="1"]');
     return singles.length >= 4;
   }
-  function snapshot(doc) {
+  function fieldLabel(el) {
+    const d = el.ownerDocument;
+    const aria = el.getAttribute("aria-label");
+    if (aria && aria.trim()) return aria;
+    const by = el.getAttribute("aria-labelledby");
+    if (by) {
+      const t = by.split(/\s+/).map((id) => d.getElementById(id)).filter(Boolean).map((n) => n.textContent).join(" ");
+      if (t.trim()) return t;
+    }
+    const own = el.labels && el.labels[0];
+    if (own && own.textContent.trim()) return own.textContent;
+    const wrap = el.closest("label");
+    if (wrap && wrap.textContent.trim()) return wrap.textContent;
+    return el.getAttribute("placeholder") || el.getAttribute("name") || el.id || "";
+  }
+  function fieldType(el) {
+    const tag = el.tagName.toLowerCase();
+    if (tag !== "input") return tag;
+    return (el.getAttribute("type") || "text").toLowerCase();
+  }
+  var HEADING = 'h1, h2, h3, h4, h5, [role="heading"], legend';
+  function formHeading(container) {
+    const d = container.ownerDocument;
+    const aria = container.getAttribute && container.getAttribute("aria-label");
+    if (aria && aria.trim()) return aria;
+    const by = container.getAttribute && container.getAttribute("aria-labelledby");
+    if (by) {
+      const t = by.split(/\s+/).map((id) => d.getElementById(id)).filter(Boolean).map((n) => n.textContent).join(" ");
+      if (t.trim()) return t;
+    }
+    const inside = container.querySelector(HEADING);
+    if (inside && inside.textContent.trim()) return inside.textContent;
+    let node = container;
+    for (let up = 0; up < 3 && node && node !== d.body; up++) {
+      let prev = node.previousElementSibling;
+      for (let i = 0; i < 3 && prev; i++, prev = prev.previousElementSibling) {
+        const h = prev.matches(HEADING) ? prev : prev.querySelector(HEADING);
+        if (h && h.textContent.trim()) return h.textContent;
+      }
+      node = node.parentElement;
+    }
+    return "";
+  }
+  function formText(container) {
+    const view = container.ownerDocument.defaultView || globalThis;
+    const walker = container.ownerDocument.createTreeWalker(container, view.NodeFilter.SHOW_TEXT);
+    let out = "";
+    let node;
+    while ((node = walker.nextNode()) && out.length < 400) {
+      const parent = node.parentElement;
+      if (!parent || parent.closest("select, option, script, style, noscript, template, svg")) continue;
+      const t = node.nodeValue.replace(/\s+/g, " ").trim();
+      if (t && isNodeVisible(parent)) out += (out ? " " : "") + t;
+    }
+    return out;
+  }
+  function tightest(fields) {
+    let node = fields[0];
+    for (const f of fields.slice(1)) {
+      while (node && !node.contains(f)) node = node.parentElement;
+    }
+    if (node && fields.length === 1 && node === fields[0]) node = node.parentElement;
+    return node || fields[0].ownerDocument.body;
+  }
+  function regionRank(r) {
+    return r === "dialog" ? 0 : r === "main" ? 1 : r === "" ? 2 : 3;
+  }
+  function describeForms(d, rows, pipelineRoot) {
+    const groups = /* @__PURE__ */ new Map();
+    for (const el of d.querySelectorAll(FILLABLE2)) {
+      if (el.closest(OWN_UI4) || !isVisible(el)) continue;
+      const container = el.closest("form") || (pipelineRoot && pipelineRoot.contains && pipelineRoot.contains(el) ? pipelineRoot : null) || el.closest(LANDMARK) || d.body;
+      if (!groups.has(container)) groups.set(container, []);
+      groups.get(container).push(el);
+    }
+    const isPipeline = (c) => !!pipelineRoot && (c === pipelineRoot || c.contains(pipelineRoot) || pipelineRoot.contains(c));
+    const list = [...groups.entries()].map(([found, fields]) => {
+      const container = found === d.body ? tightest(fields) : found;
+      return { container, fields, region: region(container), pipeline: isPipeline(container) };
+    });
+    list.sort((a, b) => b.pipeline - a.pipeline || regionRank(a.region) - regionRank(b.region) || b.fields.length - a.fields.length);
+    return list.slice(0, MAX_FORMS).map((g, i) => {
+      const id = `f${i + 1}`;
+      formRegistry.set(id, g.container);
+      const has = (sel) => {
+        try {
+          return !!g.container.querySelector(sel);
+        } catch (_) {
+          return false;
+        }
+      };
+      const buttons = [];
+      for (const r of rows) {
+        if (g.container.contains(r.el)) {
+          r.form = r.form || id;
+          if (buttons.length < 6) buttons.push(r);
+        }
+      }
+      return {
+        id,
+        region: g.region,
+        heading: clip(formHeading(g.container), 120),
+        text: clip(formText(g.container), 300),
+        fields: g.fields.slice(0, MAX_FORM_FIELDS).map((el) => ({
+          label: clip(fieldLabel(el), 60),
+          type: fieldType(el),
+          required: !!(el.required || el.getAttribute("aria-required") === "true")
+        })),
+        fieldCount: g.fields.length,
+        buttons,
+        hasFile: has('input[type="file"]'),
+        hasEmail: g.fields.some((el) => /email/i.test(`${el.type} ${el.name} ${el.getAttribute("autocomplete") || ""}`)),
+        hasPassword: has('input[type="password"]'),
+        pipeline: g.pipeline
+      };
+    });
+  }
+  function snapshot(doc, opts) {
     const d = doc || globalThis.document;
     const loc = d.defaultView && d.defaultView.location || globalThis.location;
     registry = /* @__PURE__ */ new Map();
+    formRegistry = /* @__PURE__ */ new Map();
     const rows = [];
     const seen = /* @__PURE__ */ new Set();
     for (const el of d.querySelectorAll(CLICKABLE)) {
@@ -9673,10 +9824,16 @@ ${lists.join("\n")}` : "");
       rows.push(e);
     }
     rows.sort((a, b) => score(b) - score(a));
-    const elements = rows.slice(0, MAX_ELEMENTS).map((e, i) => {
-      const id = `e${i + 1}`;
-      registry.set(id, e.el);
-      const { el, ...plain } = e;
+    const kept = rows.slice(0, MAX_ELEMENTS);
+    kept.forEach((e, i) => {
+      e.id = `e${i + 1}`;
+      e.form = "";
+      registry.set(e.id, e.el);
+    });
+    const forms = describeForms(d, kept, opts && opts.pipelineRoot);
+    for (const f of forms) f.buttons = f.buttons.map((r) => r.id);
+    const elements = kept.map((e) => {
+      const { el, id, ...plain } = e;
       return Object.assign({ id }, plain);
     });
     const headings = [];
@@ -9701,8 +9858,13 @@ ${lists.join("\n")}` : "");
       headings,
       text: visibleText(d),
       elements,
+      forms,
       flags
     };
+  }
+  function formRoot(id) {
+    const el = formRegistry.get(String(id));
+    return el && el.isConnected ? el : null;
   }
   function resolve(id) {
     const el = registry.get(String(id));
@@ -9762,7 +9924,9 @@ ${lists.join("\n")}` : "");
     stuck: "The page didn\u2019t change after the last clicks. Move it on by hand, then press Continue.",
     repeat: "The agent was about to repeat a click that didn\u2019t help. Move the page on by hand, then press Continue.",
     unsure: "The agent wasn\u2019t sure what to do on this page. Move it on by hand, then press Continue.",
-    noForm: "The agent expected a form here and found none. Move the page on by hand, then press Continue."
+    noForm: "The agent expected a form here and found none. Move the page on by hand, then press Continue.",
+    notFilled: "This page would send an application, but the agent hasn\u2019t filled one yet. Check the page, then press Continue.",
+    notApplication: "The agent wasn\u2019t sure which form on this page is the application. Fill it by hand, then press Continue."
   };
   function urlNoHash(url) {
     return String(url || "").split("#")[0];
@@ -9914,6 +10078,8 @@ ${lists.join("\n")}` : "");
       // the posting's Apply finder shared with the manual Start button.
       agent: {
         snapshot,
+        formRoot,
+        useFormRoot,
         click,
         guard: guard_exports,
         findApplyTarget,

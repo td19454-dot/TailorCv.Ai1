@@ -445,7 +445,10 @@
   // accept it, and structured sources are tried before any heading scan.
 
   // Page furniture that appears in headings on job boards but is never a role.
-  const ROLE_NOISE = /(match score|premium insight|premium|sign ?in|sign ?up|log ?in|join now|create (a )?job alert|job alert|set alert|save this job|jobs? you (may|might)|recommended for you|people also viewed|people you can reach|meet the hiring team|similar jobs|more jobs|top job picks|search results|apply now|easy apply|share this|cookie|your profile|upgrade|try .* free)/i;
+  // LinkedIn's company panel below the description ("Company photos",
+  // "Trending employee content", …) is headings too: "Started — Company photos
+  // at Abbott" was the agent's step log when the title element was missing.
+  const ROLE_NOISE = /(match score|premium insight|premium|sign ?in|sign ?up|log ?in|join now|create (a )?job alert|job alert|set alert|save this job|jobs? you (may|might)|recommended for you|people also viewed|people you can reach|meet the hiring team|similar jobs|more jobs|top job picks|search results|apply now|easy apply|share this|cookie|your profile|upgrade|try .* free|company photos|trending employee content|interested in working with us|benefits found in job post|job activity)/i;
 
   // Section labels *inside* the posting. "About the job" is the heading above
   // the description, not the job's title — it reached the panel because the
@@ -2781,7 +2784,9 @@
 
     let result;
     try {
-      if (applyForm) {
+      // opts.frame: the agent chose the embedded form over a form in this page
+      // (a newsletter box beside an embedded Greenhouse application).
+      if (applyForm && !(opts && opts.frame && applyFrame)) {
         result = await AF.runAutofill(runCtx, (p) => {
           const text = AF.ui.PHASE_TEXT[p.phase];
           if (text) {
@@ -3290,6 +3295,7 @@
 
   function agentStop() {
     agentStopRequested = true;
+    AF.agent.useFormRoot(null);
     if (auto && auto.active) stopAutoApply();
     return sendMessage({ type: 'AGENT_STOP' });
   }
@@ -3302,13 +3308,30 @@
   /** The page as the worker sees it: the module's snapshot plus what this script knows. */
   function agentSnapshot() {
     refreshApplyMode();
-    const snap = AF.agent.snapshot(document);
+    const snap = AF.agent.snapshot(document, { pipelineRoot: applyForm && applyForm.root });
     const ats = (applyForm && applyForm.ats) || (applyFrame && applyFrame.ats)
       || AF.detectAts(location.href) || 'generic';
     const fieldCount = applyForm ? (applyForm.fields || []).length : (applyFrame ? (applyFrame.fieldCount || 0) : 0);
     const present = hasForm()
       && (fieldCount > 0 || !!(applyForm && (applyForm.tilesOnly || applyForm.sectionsClosed)));
-    snap.form = { present, framed: !applyForm && !!applyFrame, fieldCount, ats };
+    const framed = !applyForm && !!applyFrame;
+    // A form in a sub-frame (Greenhouse or Lever embedded on a company's own
+    // domain) is not in this document, but it is one form all the same — listed
+    // even when this page has a form of its own, which may be a newsletter box.
+    if (applyFrame) {
+      snap.forms.unshift({
+        id: 'frame', region: 'main', heading: `Application form embedded from ${applyFrame.ats || 'a job board'}`,
+        text: '', fields: [], fieldCount: applyFrame.fieldCount || 0, buttons: [],
+        hasFile: false, hasEmail: false, hasPassword: false, framed: true, pipeline: framed,
+      });
+    }
+    // Code fills without asking only a known ATS's own application: its domain
+    // and an application URL (or Workday / Oracle, whose flows content.js
+    // already drives). Anything else — a careers site's own pages, with a
+    // newsletter box beside the Apply button — is the model's to read.
+    const certain = present && ats !== 'generic'
+      && (framed || ats === 'workday' || ats === 'oracle' || !!(AF.looksLikeApplyUrl && AF.looksLikeApplyUrl(location.href)));
+    snap.form = { present, framed, fieldCount, ats, certain };
     snap.step = stepKey();
     snap.flags.atsFinal = (ats === 'workday' || isOracleFlow()) ? isFinalStep() : false;
     return snap;
@@ -3351,12 +3374,23 @@
   }
 
   /** Fill this page for the agent, and tell the worker how it went. */
-  async function agentFill() {
+  async function agentFill(formId) {
     agentFilling = true;
     try {
       // The fill draws its progress in the panel, which a tab the agent just
       // opened may not have yet.
       if (!document.getElementById('tailorcv-sidebar')) await createPanel();
+      // Fill the form the agent chose and nothing else on the page: not the
+      // newsletter box or job-alert signup beside it. 'frame' is an embedded
+      // form, which the fill reaches through its frame as it always has.
+      if (formId && formId !== 'frame') {
+        const root = AF.agent.formRoot(formId);
+        if (!root) {
+          agentEmit({ kind: 'error', message: 'The form changed before it could be filled. Press Continue to look again.' });
+          return;
+        }
+        AF.agent.useFormRoot(root);
+      }
       refreshApplyMode();
       const ats = (applyForm && applyForm.ats) || AF.detectAts(location.href);
       if (ats === 'workday' || ats === 'oracle') {
@@ -3366,11 +3400,11 @@
         return;
       }
       agentDriven = false;
-      const result = await runAutofill({ auto: true });
+      const result = await runAutofill({ auto: true, frame: formId === 'frame' });
       if (agentStopRequested) return;
       if (result.error) {
         if (result.error === 'no_form' || result.error === 'no_fields') {
-          agentEmit({ kind: 'fill_done', filled: 0 });
+          agentEmit({ kind: 'fill_done', filled: 0, noForm: true });
         } else {
           agentEmit({ kind: 'error', message: humanFillError(result.error) });
         }
@@ -3454,10 +3488,11 @@
       case 'AGENT_FILL':
         if (agentFilling || applyBusy) return { started: false, error: 'A fill is already running on this page.' };
         agentStopRequested = false;
-        agentFill();
+        agentFill(msg.formId || '');
         return { started: true };
       case 'AGENT_STOP_FILL':
         agentStopRequested = true;
+        AF.agent.useFormRoot(null);
         if (auto && auto.active) stopAutoApply();
         return { ok: true };
       case 'AGENT_RENDER':

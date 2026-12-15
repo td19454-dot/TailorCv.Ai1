@@ -15,7 +15,9 @@
     stuck: "The page didn\u2019t change after the last clicks. Move it on by hand, then press Continue.",
     repeat: "The agent was about to repeat a click that didn\u2019t help. Move the page on by hand, then press Continue.",
     unsure: "The agent wasn\u2019t sure what to do on this page. Move it on by hand, then press Continue.",
-    noForm: "The agent expected a form here and found none. Move the page on by hand, then press Continue."
+    noForm: "The agent expected a form here and found none. Move the page on by hand, then press Continue.",
+    notFilled: "This page would send an application, but the agent hasn\u2019t filled one yet. Check the page, then press Continue.",
+    notApplication: "The agent wasn\u2019t sure which form on this page is the application. Fill it by hand, then press Continue."
   };
   function newRun({ tabId, job, now }) {
     return {
@@ -32,7 +34,9 @@
       stepCount: 0,
       steps: [],
       filled: {},
-      // stepKey -> fills
+      // formKey -> fills
+      filledPages: 0,
+      // application pages filled so far: "done" needs one
       clicked: {},
       // clickKey -> 1
       noProgress: 0,
@@ -63,6 +67,9 @@
     }
     return `${path}#${snap && snap.step || ""}`;
   }
+  function formKey(snap, formId) {
+    return `${stepKey(snap)}|${formId || ""}`;
+  }
   function clickKey(fp, el) {
     return `${fp}|${el && (el.text || el.aria) || ""}`;
   }
@@ -71,47 +78,52 @@
     if (run.steps.length > MAX_STEPS_KEPT) run.steps.splice(0, run.steps.length - MAX_STEPS_KEPT);
   }
   var pause = (message) => ({ type: "pause", message });
+  function knownForm(snap) {
+    if (!(snap && snap.form && snap.form.certain)) return null;
+    return (snap && snap.forms || []).find((f) => f.pipeline) || null;
+  }
+  function reachedEnd(run) {
+    return run.filledPages > 0 ? { type: "done", message: MSG.done } : pause(MSG.notFilled);
+  }
   function decide(run, snap, now) {
     if (run.stepCount >= MAX_STEPS) return pause(MSG.steps);
     if (now - run.startedAt > MAX_RUN_MS) return pause(MSG.time);
     const flags = snap && snap.flags || {};
-    const form = snap && snap.form || {};
     if (flags.easyApplyOnly) return pause(MSG.easyApply);
-    const key2 = stepKey(snap);
-    if (form.present && !run.filled[key2]) return { type: "fill", key: key2 };
-    if (flags.atsFinal || flags.looksFinal) return { type: "done", message: MSG.done };
+    const known = knownForm(snap);
+    if (known) {
+      const key2 = formKey(snap, known.id);
+      if (!run.filled[key2]) return { type: "fill", key: key2, formId: known.id, label: known.heading || "" };
+    }
+    if (flags.atsFinal) return { type: "done", message: MSG.done };
     const fp = fingerprint(snap);
     if (run.gateClearedFp !== fp) {
       if (flags.codeInput) return pause(MSG.code);
       if (flags.password) return pause(MSG.password);
-    }
-    if (!form.present) {
-      const applies = (snap && snap.elements || []).filter((e) => e.apply && !e.forbidden && !e.disabled);
-      if (applies.length === 1 && !run.clicked[clickKey(fp, applies[0])]) {
-        return { type: "click", id: applies[0].id, label: applies[0].text || applies[0].aria, reason: "the posting\u2019s Apply button" };
-      }
     }
     return { type: "ask_model" };
   }
   function fromModel(run, snap, resp) {
     const r = resp || {};
     const reason = String(r.reason || "").slice(0, 200);
-    const form = snap && snap.form || {};
+    if (r.confidence === "low" && r.action !== "wait_for_user") return pause(reason || MSG.unsure);
     if (r.action === "click") {
       const el = (snap && snap.elements || []).find((e) => e.id === r.id);
       if (!el) return pause(MSG.unsure);
-      if (el.forbidden === "submit" || el.forbidden === "form_submit") return { type: "done", message: MSG.done };
+      if (el.forbidden === "submit" || el.forbidden === "form_submit") return reachedEnd(run);
       if (el.forbidden || el.disabled) return pause(MSG.unsure);
       if (run.clicked[clickKey(fingerprint(snap), el)]) return pause(MSG.repeat);
       return { type: "click", id: el.id, label: el.text || el.aria, reason };
     }
     if (r.action === "fill_form") {
-      if (!form.present) return pause(MSG.noForm);
-      const key2 = stepKey(snap);
+      const form = (snap && snap.forms || []).find((f) => f.id === r.form);
+      if (!form) return pause(MSG.noForm);
+      if (!r.forms || r.forms[form.id] !== "application") return pause(MSG.notApplication);
+      const key2 = formKey(snap, form.id);
       if ((run.filled[key2] || 0) >= MAX_FILLS_PER_STEP) return pause(reason || MSG.unsure);
-      return { type: "fill", key: key2 };
+      return { type: "fill", key: key2, formId: form.id, label: form.heading || "", reason };
     }
-    if (r.action === "done") return { type: "done", message: MSG.done };
+    if (r.action === "done") return reachedEnd(run);
     if (r.action === "wait_for_user") return pause(reason || MSG.unsure);
     return pause(MSG.unsure);
   }
@@ -323,12 +335,12 @@
       run.filled[move.key] = (run.filled[move.key] || 0) + 1;
       run.status = "filling";
       run.pending = { kind: "fill", key: move.key, at: now };
-      record(run, "fill", "Filling the form on this page", "", now);
+      record(run, "fill", move.label ? `Filling \u201C${move.label}\u201D` : "Filling the application form", move.reason || "", now);
       await save(run);
       await render(run);
       let res = null;
       try {
-        res = await toTab(run.tabId, { type: "AGENT_FILL" });
+        res = await toTab(run.tabId, { type: "AGENT_FILL", formId: move.formId || "" });
       } catch (_) {
         res = null;
       }
@@ -350,7 +362,9 @@
       }
       if (!res || !res.ok) {
         if (res && (res.refused === "submit" || res.refused === "form_submit")) {
-          await finishRun(run);
+          const end = reachedEnd(run);
+          if (end.type === "done") await finishRun(run);
+          else await pauseRun(run, end.message);
           return;
         }
         if (res && res.error === "stale" && !run.staleRetry) {
@@ -389,7 +403,24 @@
       inModal: !!e.inModal,
       disabled: !!e.disabled,
       forbidden: e.forbidden || "",
-      apply: !!e.apply
+      apply: !!e.apply,
+      form: e.form || ""
+    };
+  }
+  function formForServer(f) {
+    return {
+      id: f.id,
+      region: f.region || "",
+      heading: f.heading || "",
+      text: f.text || "",
+      fields: (f.fields || []).slice(0, 12).map((x) => ({ label: x.label || "", type: x.type || "", required: !!x.required })),
+      fieldCount: f.fieldCount || 0,
+      buttons: (f.buttons || []).slice(0, 6),
+      hasFile: !!f.hasFile,
+      hasEmail: !!f.hasEmail,
+      hasPassword: !!f.hasPassword,
+      framed: !!f.framed,
+      pipeline: !!f.pipeline
     };
   }
   async function askModel(run, snap) {
@@ -403,6 +434,8 @@
       headings: (snap.headings || []).slice(0, 12),
       text: String(snap.text || "").slice(0, 4e3),
       elements: (snap.elements || []).slice(0, 120).map(elementForServer),
+      forms: (snap.forms || []).slice(0, 10).map(formForServer),
+      filledPages: run.filledPages || 0,
       form: snap.form || { present: false },
       flags: snap.flags || {},
       history: historyFor(run)
@@ -504,6 +537,7 @@
         run.pending = null;
         run.pauseSource = "";
         const n = Number(msg.filled) || 0;
+        if (!msg.noForm) run.filledPages = (run.filledPages || 0) + 1;
         record(run, "filled", `Filled this page${n ? ` (${n} field${n === 1 ? "" : "s"})` : ""}`, "", now);
         await save(run);
         schedule(tabId, SETTLE_MS);
