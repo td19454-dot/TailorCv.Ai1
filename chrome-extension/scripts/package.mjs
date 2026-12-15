@@ -32,6 +32,9 @@ const SHIPPED = [
   'analytics.bundle.js',
   'styles.bundle.js',
   'autofill.bundle.js',
+  // Loaded by background.js with importScripts, which the manifest check below
+  // cannot see — so this line is the only thing that ships it.
+  'agent_bg.bundle.js',
   // "See what changed": the page content.js frames over the job page, and the
   // editor's modal it runs (copied from static/ by `npm run build`).
   'changes.html',

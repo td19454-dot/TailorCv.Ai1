@@ -28,6 +28,11 @@ import { press } from './autofill/tiles.js';
 import * as ui from './autofill/ui.js';
 import { capturePageStructure } from './autofill/capture.js';
 import * as match from './autofill/match.js';
+import { snapshot as agentSnapshot } from './agent/snapshot.js';
+import { click as agentClick } from './agent/act.js';
+import * as agentGuard from './agent/guard.js';
+import { findApplyTarget, easyApplyOnly, controlName } from './agent/apply.js';
+import { fingerprint as agentFingerprint } from './agent/policy.js';
 
 const isTopFrame = globalThis.window === globalThis.window.parent;
 
@@ -180,6 +185,18 @@ if (!globalThis.__tcvAutofill) {
 
     selfTest,
     handleFrameMessage,
+
+    // The apply agent's page side: what it sees, its one click (guarded), and
+    // the posting's Apply finder shared with the manual Start button.
+    agent: {
+      snapshot: agentSnapshot,
+      click: agentClick,
+      guard: agentGuard,
+      findApplyTarget,
+      easyApplyOnly,
+      controlName,
+      fingerprint: agentFingerprint,
+    },
   };
 }
 

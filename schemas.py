@@ -172,3 +172,61 @@ class AutofillPlanRequest(BaseModel):
     # Auto-apply's second pass on one page: the required fields still empty,
     # which the model must answer (best reading of the resume) rather than skip.
     force: bool = False
+
+
+class AgentElement(BaseModel):
+    """One clickable control on the page the apply agent is on.
+
+    `forbidden` is the extension's own guard verdict (chrome-extension/src/agent/
+    guard.js). Advisory here, like AutofillField.sensitive: the server re-checks
+    the words itself and can only add caution."""
+    id: str = Field(min_length=1, max_length=12)
+    tag: str = Field(default="", max_length=12)
+    text: str = Field(default="", max_length=200)
+    aria: str = Field(default="", max_length=200)
+    hrefHost: str = Field(default="", max_length=253)
+    external: bool = False
+    region: str = Field(default="", max_length=20)
+    inForm: bool = False
+    inModal: bool = False
+    disabled: bool = False
+    forbidden: str = Field(default="", max_length=20)
+    apply: bool = False
+
+
+class AgentForm(BaseModel):
+    present: bool = False
+    framed: bool = False
+    fieldCount: int = Field(default=0, ge=0, le=2000)
+    ats: str = Field(default="generic", max_length=40)
+
+
+class AgentFlags(BaseModel):
+    password: bool = False
+    codeInput: bool = False
+    signIn: bool = False
+    easyApplyOnly: bool = False
+    looksFinal: bool = False
+    atsFinal: bool = False
+
+
+class AgentHistoryItem(BaseModel):
+    kind: str = Field(default="", max_length=20)
+    label: str = Field(default="", max_length=200)
+    detail: str = Field(default="", max_length=240)
+
+
+class AgentStepRequest(BaseModel):
+    """What the apply agent sees of one page: its words and its controls, never
+    a value typed into a field."""
+    jobTitle: str = Field(default="", max_length=300)
+    jobCompany: str = Field(default="", max_length=300)
+    jdExcerpt: str = Field(default="", max_length=2000)
+    url: str = Field(default="", max_length=2000)
+    title: str = Field(default="", max_length=300)
+    headings: list[str] = Field(default_factory=list, max_length=12)
+    text: str = Field(default="", max_length=4000)
+    elements: list[AgentElement] = Field(default_factory=list, max_length=120)
+    form: AgentForm = Field(default_factory=AgentForm)
+    flags: AgentFlags = Field(default_factory=AgentFlags)
+    history: list[AgentHistoryItem] = Field(default_factory=list, max_length=12)

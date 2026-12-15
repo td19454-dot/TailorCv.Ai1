@@ -1,0 +1,456 @@
+// The apply agent's loop, in the background service worker.
+//
+// Bundled to agent_bg.bundle.js and loaded by background.js with importScripts.
+// It lives here, not in the page, because the page script is destroyed on every
+// navigation and a run has to follow the person from LinkedIn to the company's
+// site in another tab.
+//
+// The loop is a state machine, not one long async function: a service worker is
+// stopped after ~30 s idle, so the run is a record in chrome.storage.session and
+// each event (a page finishing loading, a click landing, a fill reporting back)
+// reads it, takes one step, and writes it back. A worker that restarts mid-run
+// picks the record up on the next event.
+//
+// It never submits. "done" is the review page; the page-side guard refuses the
+// submit click even if everything here were wrong.
+
+import * as P from './policy.js';
+
+const BASE_URL = (self.__TCV_ENV && self.__TCV_ENV.BASE_URL) || 'https://thetailorcv.com';
+
+const SETTLE_MS = 900;          // after a load completes, before reading the page
+const CLICK_SETTLE_MS = 1500;   // after a click, before reading the page
+const CLICK_WAIT_MS = 4000;     // how long a click gets to change the page
+const TAB_WAIT_MS = 6000;       // ... when it should have opened a tab
+const ADOPT_WINDOW_MS = 15000;  // a new tab this soon after our click is ours
+const PING_TRIES = 24;
+const PING_MS = 500;
+
+const key = tabId => `tcv_agent:${tabId}`;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+async function load(tabId) {
+  if (tabId == null) return null;
+  const stored = await chrome.storage.session.get(key(tabId));
+  return stored[key(tabId)] || null;
+}
+async function save(run) {
+  await chrome.storage.session.set({ [key(run.tabId)]: run });
+}
+async function drop(tabId) {
+  await chrome.storage.session.remove(key(tabId));
+}
+
+function toTab(tabId, msg) {
+  return chrome.tabs.sendMessage(tabId, msg, { frameId: 0 });
+}
+
+async function render(run, override) {
+  const view = Object.assign(P.publicView(run), override || {});
+  try { await toTab(run.tabId, { type: 'AGENT_RENDER', run: view }); } catch (_) { /* page not ready */ }
+}
+
+// ── scheduling ─────────────────────────────────────────────────────────────
+
+const timers = new Map();
+const busy = new Set();
+
+function schedule(tabId, ms) {
+  clearTimeout(timers.get(tabId));
+  timers.set(tabId, setTimeout(() => {
+    timers.delete(tabId);
+    advance(tabId).catch(err => console.warn('[TailorCV agent] step failed —', err && err.message));
+  }, ms));
+}
+
+async function pageReady(tabId) {
+  for (let i = 0; i < PING_TRIES; i++) {
+    try {
+      const res = await toTab(tabId, { type: 'AGENT_PING' });
+      if (res && res.ok) return res;
+    } catch (_) { /* content script not there yet */ }
+    await sleep(PING_MS);
+  }
+  return null;
+}
+
+async function snapshotOf(tabId) {
+  try {
+    const res = await toTab(tabId, { type: 'AGENT_SNAPSHOT' });
+    return res && res.snapshot ? res.snapshot : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+// ── state changes ──────────────────────────────────────────────────────────
+
+async function pauseRun(run, message, extra) {
+  run.status = 'paused';
+  run.message = message;
+  run.pending = null;
+  run.pauseSource = (extra && extra.source) || '';
+  run.blockers = (extra && extra.blockers) || [];
+  P.record(run, 'pause', message, '', Date.now());
+  await save(run);
+  await render(run);
+}
+
+async function finishRun(run, message) {
+  run.status = 'done';
+  run.message = message || P.MSG.done;
+  run.pending = null;
+  P.record(run, 'done', 'Reached the review page', '', Date.now());
+  await save(run);
+  await render(run);
+}
+
+function hostOf(url) {
+  try { return new URL(url).host; } catch (_) { return ''; }
+}
+
+/** Move a run to the tab its click opened. */
+async function adopt(run, fromTab, toTabId, url) {
+  if (fromTab === toTabId) return;
+  const host = hostOf(url) || 'the new tab';
+  await render(run, { status: 'moved', message: `Continuing in the ${host} tab.` });
+  run.tabId = toTabId;
+  run.pending = null;
+  run.noProgress = 0;
+  P.record(run, 'open', `Opened ${host}`, '', Date.now());
+  await drop(fromTab);
+  await save(run);
+  try { await chrome.tabs.update(toTabId, { active: true }); } catch (_) { /* closed already */ }
+  // The load-complete event normally drives the next step; this is the fallback.
+  schedule(toTabId, 3000);
+}
+
+async function openInNewTab(run, url) {
+  const from = run.tabId;
+  let tab;
+  try {
+    tab = await chrome.tabs.create({ url, openerTabId: from, active: true });
+  } catch (e) {
+    await pauseRun(run, `Couldn't open ${hostOf(url) || 'the application'} — open it by hand, then press Continue.`);
+    return;
+  }
+  await adopt(run, from, tab.id, url);
+}
+
+// ── the step ───────────────────────────────────────────────────────────────
+
+async function advance(tabId) {
+  if (busy.has(tabId)) { schedule(tabId, 700); return; }
+  busy.add(tabId);
+  try {
+    let run = await load(tabId);
+    if (!run || run.status !== 'running') return;
+
+    if (!(await pageReady(tabId))) {
+      await pauseRun(run, 'This page didn’t load TailorCV. Reload it, then press Continue.');
+      return;
+    }
+    let snap = await snapshotOf(tabId);
+    if (!snap) {
+      await pauseRun(run, P.MSG.unsure);
+      return;
+    }
+
+    // After a click: give the page time to react before deciding it didn't.
+    if (run.pending && run.pending.kind === 'click') {
+      // A click expected to open a tab (the posting's Apply) gets its whole
+      // window unless the tab is adopted first: LinkedIn redraws its own page
+      // as it opens one, and deciding on that redraw meant pressing Apply twice.
+      const expectTab = !!run.pending.expectTab;
+      const deadline = Date.now() + (expectTab ? TAB_WAIT_MS : CLICK_WAIT_MS);
+      while ((expectTab || P.fingerprint(snap) === run.pending.fp) && Date.now() < deadline) {
+        await sleep(700);
+        const fresh = await load(tabId);
+        if (!fresh || fresh.status !== 'running') return;   // adopted by another tab, or stopped
+        snap = (await snapshotOf(tabId)) || snap;
+      }
+      run = (await load(tabId)) || run;
+      if (!run.pending) return;   // another event handled it meanwhile
+      const label = run.pending.label;
+      // No tab came: this Apply is not to be pressed again on this page. The
+      // model sees it in the history and picks what the page now offers.
+      if (expectTab) run.clicked[P.clickKey(P.fingerprint(snap), { text: label })] = 1;
+      const outcome = P.noteClickOutcome(run, snap);
+      run.pending = null;
+      if (outcome === 'stuck') { await pauseRun(run, P.MSG.stuck); return; }
+      if (outcome === 'same') P.record(run, 'note', `Nothing changed after “${label}”`, '', Date.now());
+    }
+
+    if (run.clearGate) {
+      run.gateClearedFp = P.fingerprint(snap);
+      run.clearGate = false;
+    }
+
+    let move = P.decide(run, snap, Date.now());
+    if (move.type === 'ask_model') {
+      await render(run, { message: 'Reading the page…' });
+      const res = await askModel(run, snap);
+      move = res.error ? { type: 'pause', message: res.error } : P.fromModel(run, snap, res.data);
+    }
+    await execute(run, snap, move);
+  } finally {
+    busy.delete(tabId);
+  }
+}
+
+async function execute(run, snap, move) {
+  const now = Date.now();
+  if (move.type === 'pause') { await pauseRun(run, move.message); return; }
+  if (move.type === 'done') { await finishRun(run, move.message); return; }
+
+  if (move.type === 'fill') {
+    run.stepCount += 1;
+    run.filled[move.key] = (run.filled[move.key] || 0) + 1;
+    run.status = 'filling';
+    run.pending = { kind: 'fill', key: move.key, at: now };
+    P.record(run, 'fill', 'Filling the form on this page', '', now);
+    await save(run);
+    await render(run);
+    let res = null;
+    try { res = await toTab(run.tabId, { type: 'AGENT_FILL' }); } catch (_) { res = null; }
+    if (!res || !res.started) {
+      run.status = 'running';
+      await pauseRun(run, (res && res.error) || 'Couldn’t start filling this page. Fill it by hand, then press Continue.');
+    }
+    return;
+  }
+
+  if (move.type === 'click') {
+    run.stepCount += 1;
+    const fp = P.fingerprint(snap);
+    run.clicked[P.clickKey(fp, { text: move.label })] = 1;
+    let res = null;
+    try { res = await toTab(run.tabId, { type: 'AGENT_CLICK', id: move.id }); } catch (_) { res = null; }
+    if (!res || !res.ok) {
+      if (res && (res.refused === 'submit' || res.refused === 'form_submit')) { await finishRun(run); return; }
+      if (res && res.error === 'stale' && !run.staleRetry) {
+        // The page redrew between the snapshot and the click: read it again, once.
+        run.staleRetry = true;
+        await save(run);
+        schedule(run.tabId, 300);
+        return;
+      }
+      await pauseRun(run, res && res.refused
+        ? `The agent won’t click “${res.label || move.label}”. Carry on by hand, then press Continue.`
+        : P.MSG.unsure);
+      return;
+    }
+    run.staleRetry = false;
+    if (res.href) {
+      P.record(run, 'click', res.label || move.label, move.reason, now);
+      await save(run);
+      await openInNewTab(run, res.href);
+      return;
+    }
+    P.record(run, 'click', res.label || move.label, move.reason, now);
+    run.pending = { kind: 'click', fp, label: res.label || move.label, at: now, expectTab: false };
+    await save(run);
+    await render(run);
+    schedule(run.tabId, CLICK_SETTLE_MS);
+  }
+}
+
+// ── the model ──────────────────────────────────────────────────────────────
+
+function elementForServer(e) {
+  return {
+    id: e.id, tag: e.tag, text: e.text, aria: e.aria || '', hrefHost: e.hrefHost || '',
+    external: !!e.external, region: e.region || '', inForm: !!e.inForm, inModal: !!e.inModal,
+    disabled: !!e.disabled, forbidden: e.forbidden || '', apply: !!e.apply,
+  };
+}
+
+async function askModel(run, snap) {
+  const job = run.job || {};
+  const payload = {
+    jobTitle: String(job.role || '').slice(0, 300),
+    jobCompany: String(job.company || '').slice(0, 300),
+    jdExcerpt: String(job.jd || '').slice(0, 2000),
+    url: String(snap.url || '').slice(0, 2000),
+    title: snap.title || '',
+    headings: (snap.headings || []).slice(0, 12),
+    text: String(snap.text || '').slice(0, 4000),
+    elements: (snap.elements || []).slice(0, 120).map(elementForServer),
+    form: snap.form || { present: false },
+    flags: snap.flags || {},
+    history: P.historyFor(run),
+  };
+  let res;
+  try {
+    res = await fetch(`${BASE_URL}/api/extension/agent/step`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  } catch (_) {
+    return { error: 'The agent couldn’t reach TailorCV. Press Continue to try again.' };
+  }
+  if (res.status === 401) return { error: 'Log in to TailorCV (open the panel), then press Continue.' };
+  if (res.status === 402) return { error: "You've used your free autofills. Upgrade to Pro at thetailorcv.com to keep going." };
+  if (res.status === 429) return { error: 'Too many steps in a short time. Wait a minute, then press Continue.' };
+  if (!res.ok) return { error: 'The agent couldn’t work out this page. Move it on by hand, then press Continue.' };
+  try {
+    return { data: await res.json() };
+  } catch (_) {
+    return { error: P.MSG.unsure };
+  }
+}
+
+// ── events ─────────────────────────────────────────────────────────────────
+
+async function handleMessage(msg, sender) {
+  const tabId = sender && sender.tab && sender.tab.id;
+  if (tabId == null) return { error: 'no_tab' };
+  const now = Date.now();
+
+  if (msg.type === 'AGENT_START') {
+    const job = msg.job || {};
+    const run = P.newRun({ tabId, job: {
+      role: String(job.role || '').slice(0, 300),
+      company: String(job.company || '').slice(0, 300),
+      jd: String(job.jd || '').slice(0, 2000),
+      url: String(job.url || '').slice(0, 2000),
+    }, now });
+    P.record(run, 'start', job.role ? `Started — ${job.role}${job.company ? ` at ${job.company}` : ''}` : 'Started', '', now);
+    const clicked = msg.clicked;
+    if (clicked && clicked.url) {
+      run.stepCount += 1;
+      P.record(run, 'click', clicked.label || 'Apply', 'the posting’s Apply link', now);
+      await save(run);
+      await openInNewTab(run, clicked.url);
+    } else if (clicked) {
+      // content.js pressed the posting's Apply inside the person's own click, so
+      // the page's window.open still counts as their gesture. It may open a tab
+      // (adopted below) or change this one.
+      run.stepCount += 1;
+      P.record(run, 'click', clicked.label || 'Apply', 'the posting’s Apply button', now);
+      run.pending = { kind: 'click', fp: String(msg.fp || ''), label: clicked.label || 'Apply', at: now, expectTab: true };
+      await save(run);
+      await render(run);
+      schedule(tabId, CLICK_SETTLE_MS);
+    } else {
+      await save(run);
+      await render(run);
+      schedule(tabId, 50);
+    }
+    return { data: P.publicView(run) };
+  }
+
+  const run = await load(tabId);
+
+  if (msg.type === 'AGENT_STATUS') return { data: P.publicView(run) };
+  if (!run) return { error: 'no_run' };
+
+  if (msg.type === 'AGENT_CONTINUE') {
+    run.status = 'running';
+    run.message = '';
+    run.blockers = [];
+    run.pauseSource = '';
+    run.pending = null;
+    run.noProgress = 0;
+    run.clearGate = true;        // the person handled what was on this page
+    run.clicked = {};            // the page may have changed under the person's hands
+    if (run.stepCount >= P.MAX_STEPS) run.stepCount = P.MAX_STEPS - 10;
+    if (now - run.startedAt > P.MAX_RUN_MS) run.startedAt = now;
+    P.record(run, 'continue', 'Continued', '', now);
+    await save(run);
+    await render(run);
+    schedule(tabId, 50);
+    return { data: P.publicView(run) };
+  }
+
+  if (msg.type === 'AGENT_STOP') {
+    const wasFilling = run.status === 'filling';
+    run.status = 'stopped';
+    run.message = 'Stopped. Carry on by hand, or start the agent again.';
+    run.pending = null;
+    P.record(run, 'stop', 'Stopped', '', now);
+    await save(run);
+    if (wasFilling) { try { await toTab(tabId, { type: 'AGENT_STOP_FILL' }); } catch (_) { /* gone */ } }
+    await render(run);
+    return { data: P.publicView(run) };
+  }
+
+  if (msg.type === 'AGENT_EVENT') {
+    if (run.status !== 'filling' && run.status !== 'paused') return { data: P.publicView(run) };
+    if (msg.kind === 'fill_done') {
+      run.status = 'running';
+      run.pending = null;
+      run.pauseSource = '';
+      const n = Number(msg.filled) || 0;
+      P.record(run, 'filled', `Filled this page${n ? ` (${n} field${n === 1 ? '' : 's'})` : ''}`, '', now);
+      await save(run);
+      schedule(tabId, SETTLE_MS);
+    } else if (msg.kind === 'final') {
+      // Workday / Oracle's own loop reached Review and drew its results there.
+      run.pauseSource = 'fill';
+      await finishRun(run, P.MSG.done);
+    } else if (msg.kind === 'paused') {
+      // The form's results view shows the blockers and its own Continue.
+      run.status = 'paused';
+      run.pauseSource = 'fill';
+      run.message = String(msg.message || '').slice(0, 300);
+      run.blockers = (msg.blockers || []).slice(0, 12).map(b => String(b).slice(0, 160));
+      run.pending = null;
+      P.record(run, 'pause', run.message || 'Paused on the form', '', now);
+      await save(run);
+    } else if (msg.kind === 'stopped') {
+      run.status = 'stopped';
+      run.message = 'Stopped. Carry on by hand, or start the agent again.';
+      run.pending = null;
+      P.record(run, 'stop', 'Stopped', '', now);
+      await save(run);
+    } else if (msg.kind === 'error') {
+      run.status = 'running';
+      await pauseRun(run, String(msg.message || P.MSG.unsure).slice(0, 300));
+    }
+    return { data: P.publicView(run) };
+  }
+
+  return { error: 'Unknown agent message' };
+}
+
+// A tab the run's own click opened: the run moves there.
+if (chrome.webNavigation && chrome.webNavigation.onCreatedNavigationTarget) {
+  chrome.webNavigation.onCreatedNavigationTarget.addListener(async (d) => {
+    const run = await load(d.sourceTabId);
+    if (!run || run.status !== 'running' || !run.pending || run.pending.kind !== 'click') return;
+    if (Date.now() - run.pending.at > ADOPT_WINDOW_MS) return;
+    await adopt(run, d.sourceTabId, d.tabId, d.url);
+  });
+}
+
+chrome.tabs.onUpdated.addListener(async (tabId, info) => {
+  if (info.status !== 'complete') return;
+  const run = await load(tabId);
+  if (!run) return;
+  if (run.status === 'running') { schedule(tabId, SETTLE_MS); return; }
+  if (run.status === 'filling') {
+    // A full navigation during a fill destroys the script doing it, and it
+    // will never report back. A fresh script says it is not filling.
+    await sleep(SETTLE_MS);
+    const ping = await pageReady(tabId);
+    const again = await load(tabId);
+    if (ping && !ping.filling && again && again.status === 'filling') {
+      again.status = 'running';
+      again.pending = null;
+      P.record(again, 'note', 'The page moved on during the fill', '', Date.now());
+      await save(again);
+      schedule(tabId, 50);
+    }
+  }
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  clearTimeout(timers.get(tabId));
+  timers.delete(tabId);
+  drop(tabId).catch(() => {});
+});
+
+self.__tcvAgent = { handleMessage };
