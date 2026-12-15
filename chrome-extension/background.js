@@ -20,6 +20,17 @@ try {
   console.error('TailorCV: jobsource.js failed to load —', e);
 }
 
+// The apply agent's loop (src/agent/background.js, bundled by `npm run build`).
+// Loaded here, at the top, because it registers its tab and navigation listeners
+// as it loads, and a service worker only receives events for listeners added in
+// its first synchronous run. Optional: without it, AGENT_* messages answer with
+// an error and the panel's Start Application reports it.
+try {
+  importScripts('agent_bg.bundle.js');
+} catch (e) {
+  console.error('TailorCV: agent_bg.bundle.js failed to load —', e);
+}
+
 // ── Job descriptions for application pages ──────────────────────────────────
 //
 // A page holding only the application (Workday step 2, Oracle ".../apply/
@@ -807,6 +818,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         } catch (e) {
           sendResponse({ error: e.message });
         }
+
+      } else if (typeof msg.type === 'string' && msg.type.startsWith('AGENT_')) {
+        // The apply agent. Keyed on sender.tab, which Chrome sets, so a page can
+        // only ever reach the run in its own tab.
+        sendResponse(self.__tcvAgent
+          ? await self.__tcvAgent.handleMessage(msg, sender)
+          : { error: 'The apply agent is not available in this build.' });
 
       } else {
         sendResponse({ error: 'Unknown message type' });

@@ -1453,6 +1453,7 @@
   // let the green-tick ending play once login is confirmed — the SVG has to be
   // inlined into the page DOM instead.
   async function renderLoading() {
+    if (agentOwnsPanel()) { drawAgent(); return; }
     currentView = 'loading';
     body.innerHTML = `
       <div class="tcv-loading-anim" id="tcvLoadingAnim"></div>
@@ -1595,6 +1596,7 @@
   // Layer 4. The page beat every extractor, so let the user hand us the text —
   // this is what keeps the extension useful on login-gated SPAs and odd career pages.
   function renderManual(prefill, note) {
+    if (agentOwnsPanel()) { drawAgent(); return; }
     currentView = 'manual';
     // No prefill means this is the auto-fallback (every extractor missed), not
     // the user deliberately opening "not right? edit" on an already-found job —
@@ -1644,6 +1646,7 @@
   }
 
   function renderReady(job) {
+    if (agentOwnsPanel()) { drawAgent(); return; }
     if (quotaExceeded) { renderUpgradePrompt(); return; }
     currentView = 'job';
     lastJob = job;
@@ -1743,89 +1746,20 @@
   }
 
   // ── Start Application ────────────────────────────────
-  // The posting's own Apply control is the source of truth for where the
-  // application lives. It is looked up at click time, not render time:
-  // LinkedIn paints the top card's buttons after the description, and
-  // switching jobs in a list view swaps them without a reload.
-
-  const APPLY_SELECTORS = [
-    '.jobs-apply-button',                       // LinkedIn (both <a> and <button> variants)
-    '[data-live-test-job-apply-button]',
-    '.jobs-s-apply a', '.jobs-s-apply button',
-    '#indeedApplyButton', '[data-testid="indeedApplyButton"]',
-    '#applyButtonLinkContainer a',              // Indeed "Apply on company site"
-    '[data-automation-id="adventureButton"]',   // Workday
-    'a[href*="/apply"]',
-  ];
-  const APPLY_TEXT = /^\s*(easy\s+)?apply(\s+now|\s+on\s+company\s+(site|website)|\s+for\s+this\s+job)?\s*$/i;
-
-  // LinkedIn and others route outbound links through their own redirector.
-  function unwrapRedirect(href) {
-    try {
-      const u = new URL(href, location.href);
-      if (/\/(safety\/go|redir\/redirect|redirect)\/?$/i.test(u.pathname)) {
-        const inner = u.searchParams.get('url') || u.searchParams.get('u');
-        if (inner) return new URL(inner).href;
-      }
-      return u.href;
-    } catch (_) {
-      return null;
-    }
-  }
-
-  function isVisible(el) {
-    const r = el.getBoundingClientRect();
-    return r.width > 0 && r.height > 0;
-  }
-
-  function findApplyTarget() {
-    const seen = new Set();
-    const candidates = [];
-    const add = (el) => {
-      if (!el || seen.has(el) || el.closest('#tailorcv-sidebar')) return;
-      seen.add(el);
-      candidates.push(el);
-    };
-    APPLY_SELECTORS.forEach((sel) => {
-      try { document.querySelectorAll(sel).forEach(add); } catch (_) {}
-    });
-    document.querySelectorAll('a[href], button').forEach((el) => {
-      if (APPLY_TEXT.test(el.textContent || '') || APPLY_TEXT.test(el.getAttribute('aria-label') || '')) add(el);
-    });
-
-    const visible = candidates.filter(isVisible);
-    const pool = visible.length ? visible : candidates;
-    // A real outbound link beats a button whose destination we can't see.
-    for (const el of pool) {
-      const a = el.tagName === 'A' ? el : el.querySelector('a[href]');
-      const href = a && a.getAttribute('href');
-      if (!href || href.startsWith('#') || /^javascript:/i.test(href)) continue;
-      const url = unwrapRedirect(href);
-      // Same-site links (LinkedIn's Easy Apply) open in-page flows; press those instead.
-      if (url && new URL(url).host !== location.host) return { url };
-    }
-    return pool.length ? { button: pool[0] } : null;
-  }
+  // Starts the apply agent (src/agent/): it presses the posting's Apply,
+  // follows it to the company's site, fills each page, and stops at the review
+  // page. The posting's Apply is found by src/agent/apply.js — looked up at
+  // click time, because LinkedIn paints the top card's buttons after the
+  // description and swaps them without a reload when the job changes.
 
   function startApplication() {
-    const target = findApplyTarget();
-    if (target && target.url) {
-      // The application page will not carry this description; hand it over
-      // under the job id its URL names (background.js JOB_REMEMBER).
-      if (lastJob) rememberPosting(lastJob, [target.url]);
-      window.open(target.url, '_blank', 'noopener');
-      track('start_application_clicked', { host: location.hostname, via: 'link' });
-    } else if (target && target.button) {
-      // No readable URL (LinkedIn's off-site Apply is often a <button> that
-      // opens the ATS from its own handler; Easy Apply opens a modal). Pressing
-      // it still counts as the user's gesture, so the page's pop-up goes through.
-      target.button.click();
-      track('start_application_clicked', { host: location.hostname, via: 'button' });
-    } else {
+    if (!AF || !AF.agent) {
       globalStatus.className = 'tcv-status-text tcv-error';
-      globalStatus.textContent = "✗ Couldn't find this job's Apply button — use the one on the page.";
+      globalStatus.textContent = "✗ Couldn't start the application here — use the Apply button on the page.";
       track('start_application_missing', { host: location.hostname });
+      return;
     }
+    startAgent({ fromPosting: true });
   }
 
   // Fires immediately whenever a job is detected — deterministic and LLM-free
@@ -2541,6 +2475,7 @@
 
   /** The "form detected" view, for an apply page with no job description. */
   function renderApplyReady(extra) {
+    if (agentOwnsPanel()) { drawAgent(); return; }
     currentView = 'apply';
     if (!lastStep) lastStep = stepMarker();
     const page = (extra && extra.page) || 0;
@@ -2550,6 +2485,7 @@
     AF.ui.renderReady(body, applyForm || refreshApplyMode() || { fields: [], ats: 'generic' }, applyCtx, {
       onFill: () => runAutofill(),
       onAutoApply: () => startAutoApply(),
+      onAgent: AF.agent ? () => startAgent({}) : null,
       onTailor: () => renderTailorForApplication(),
       onOpenProfile: () => window.open(PROFILE_URL, '_blank'),
       onUpgrade: () => window.open(`${BASE_URL}/#pricing`, '_blank'),
@@ -2950,8 +2886,9 @@
     };
   }
 
-  async function startAutoApply() {
+  async function startAutoApply(fromAgent) {
     if (!AF || applyBusy || (auto && auto.active && !auto.paused)) return;
+    agentDriven = !!fromAgent;
     auto = { active: true, paused: false, stop: false, pages: 1, result: null, pausedStep: '', stepFills: 0 };
     track('auto_apply_started', { host: location.hostname, ats: (applyForm || {}).ats });
     await autoLoop(true);
@@ -3104,6 +3041,7 @@
   function pauseAuto(message, blockers) {
     auto.paused = true;
     auto.pausedStep = stepMarker();
+    if (agentDriven) agentEmit({ kind: 'paused', message, blockers: (blockers || []).map(b => b.label) });
     track('auto_apply_paused', { host: location.hostname, page: auto.pages, blockers: (blockers || []).length });
     renderApplyResults(auto.result || { decisions: [], counts: {} }, autoBanner('paused', message, blockers));
   }
@@ -3111,6 +3049,7 @@
   function finishAuto(state, message) {
     auto.active = false;
     auto.paused = false;
+    if (agentDriven) agentEmit({ kind: state === 'done' ? 'final' : 'stopped' });
     track(state === 'done' ? 'auto_apply_done' : 'auto_apply_stopped', { host: location.hostname, page: auto.pages });
     const result = auto.result || { decisions: [], counts: {} };
     renderApplyResults(result, autoBanner(state, message, []));
@@ -3303,6 +3242,232 @@
     return !!(applyForm && fieldKeysOf(applyForm).length);
   }
 
+  // ── Apply agent (page side) ─────────────────────────────────
+  //
+  // The run itself lives in the background worker (src/agent/background.js),
+  // because this script is destroyed on every navigation and a run follows the
+  // person from LinkedIn to the company's site in another tab. This side only
+  // answers it: what the page looks like, one guarded click, a fill, and the
+  // panel. It never submits — the guard (src/agent/guard.js) refuses the click
+  // that would, and the worker stops at the review page.
+
+  let agentView = null;         // the worker's last view of the run in this tab
+  let agentDriven = false;      // auto-apply was started by the agent, so it reports back
+  let agentFilling = false;
+  let agentStopRequested = false;
+  const AGENT_OWNING = ['running', 'filling', 'paused', 'done'];
+
+  // While a run is live here its view owns the panel: the page detection that
+  // normally redraws it (job view, apply view, paste-a-JD) is held off, or it
+  // would replace the agent's progress mid-run. The form's own running and
+  // results views still take precedence: they are part of the run.
+  function agentOwnsPanel() {
+    return !!(agentView && AGENT_OWNING.includes(agentView.status))
+      && currentView !== 'running' && currentView !== 'results';
+  }
+
+  function agentHandlers() {
+    return {
+      onContinue: () => agentContinue(),
+      onStop: () => agentStop(),
+    };
+  }
+
+  function drawAgent() {
+    if (!body || !agentView) return;
+    currentView = 'agent';
+    AF.ui.renderAgent(body, agentView, agentHandlers());
+  }
+
+  function agentEmit(evt) {
+    return sendMessage(Object.assign({ type: 'AGENT_EVENT' }, evt));
+  }
+
+  function agentContinue() {
+    agentStopRequested = false;
+    return sendMessage({ type: 'AGENT_CONTINUE' });
+  }
+
+  function agentStop() {
+    agentStopRequested = true;
+    if (auto && auto.active) stopAutoApply();
+    return sendMessage({ type: 'AGENT_STOP' });
+  }
+
+  function agentJob() {
+    const ctx = jobContext();
+    return { role: ctx.jobTitle, company: ctx.jobCompany, jd: ctx.jdExcerpt, url: location.href };
+  }
+
+  /** The page as the worker sees it: the module's snapshot plus what this script knows. */
+  function agentSnapshot() {
+    refreshApplyMode();
+    const snap = AF.agent.snapshot(document);
+    const ats = (applyForm && applyForm.ats) || (applyFrame && applyFrame.ats)
+      || AF.detectAts(location.href) || 'generic';
+    const fieldCount = applyForm ? (applyForm.fields || []).length : (applyFrame ? (applyFrame.fieldCount || 0) : 0);
+    const present = hasForm()
+      && (fieldCount > 0 || !!(applyForm && (applyForm.tilesOnly || applyForm.sectionsClosed)));
+    snap.form = { present, framed: !applyForm && !!applyFrame, fieldCount, ats };
+    snap.step = stepKey();
+    snap.flags.atsFinal = (ats === 'workday' || isOracleFlow()) ? isFinalStep() : false;
+    return snap;
+  }
+
+  async function startAgent(opts) {
+    if (!AF || !AF.agent || applyBusy) return;
+    const fromPosting = !!(opts && opts.fromPosting) && !hasForm();
+    let clicked = null;
+    let fp = '';
+    if (fromPosting) {
+      const target = AF.agent.findApplyTarget(document, { skipEasyApply: true });
+      if (target) {
+        // The page as it was before the click, so the worker can tell whether it moved.
+        try { fp = AF.agent.fingerprint(agentSnapshot()); } catch (e) { fp = ''; }
+        const label = (AF.agent.controlName(target.el) || 'Apply').slice(0, 80);
+        if (target.url) {
+          clicked = { label, url: target.url };
+        } else if (!AF.agent.guard.isForbiddenClick(target.button)) {
+          // Pressed here, inside the person's own click, so a window.open the
+          // page makes in response still counts as their gesture (LinkedIn's
+          // off-site Apply is a <button> that opens the ATS from its handler).
+          pressButton(target.button);
+          clicked = { label };
+        }
+      }
+      if (lastJob) rememberPosting(lastJob, clicked && clicked.url ? [clicked.url] : undefined);
+    }
+    agentStopRequested = false;
+    const job = agentJob();
+    agentView = { status: 'running', message: 'Starting…', steps: [], blockers: [],
+                  job: { role: job.role, company: job.company } };
+    drawAgent();
+    track('agent_started', { host: location.hostname, via: clicked ? (clicked.url ? 'link' : 'button') : 'none' });
+    const res = await sendMessage({ type: 'AGENT_START', job, clicked, fp });
+    if (res && res.error) {
+      agentView = Object.assign({}, agentView, { status: 'stopped', message: res.error });
+      drawAgent();
+    }
+  }
+
+  /** Fill this page for the agent, and tell the worker how it went. */
+  async function agentFill() {
+    agentFilling = true;
+    try {
+      // The fill draws its progress in the panel, which a tab the agent just
+      // opened may not have yet.
+      if (!document.getElementById('tailorcv-sidebar')) await createPanel();
+      refreshApplyMode();
+      const ats = (applyForm && applyForm.ats) || AF.detectAts(location.href);
+      if (ats === 'workday' || ats === 'oracle') {
+        // Auto-apply already moves through these page by page and stops at
+        // Review; its pauseAuto / finishAuto report to the worker.
+        await startAutoApply(true);
+        return;
+      }
+      agentDriven = false;
+      const result = await runAutofill({ auto: true });
+      if (agentStopRequested) return;
+      if (result.error) {
+        if (result.error === 'no_form' || result.error === 'no_fields') {
+          agentEmit({ kind: 'fill_done', filled: 0 });
+        } else {
+          agentEmit({ kind: 'error', message: humanFillError(result.error) });
+        }
+        return;
+      }
+      const decisions = result.decisions || [];
+      let blockers = AF.pageBlockers(decisions);
+      // Required questions nothing answered get one pass from the resume, as in
+      // auto-apply's loop. Only on live decisions: a framed form's are copies.
+      if (blockers.length && decisions.length && decisions[0].row) {
+        applyBusy = true;
+        currentView = 'running';
+        AF.ui.renderRunning(body, 'Answering the required questions left…', null);
+        try {
+          const ctx = await ensureApplyContext();
+          const forced = await AF.forceAnswers(Object.assign({}, ctx, jobContext()), decisions);
+          if (forced && forced.error) console.warn('[TailorCV] agent: forced answers failed —', forced.error);
+        } catch (err) {
+          console.warn('[TailorCV] agent: forced answers failed —', err && err.message);
+        } finally {
+          applyBusy = false;
+        }
+        blockers = AF.pageBlockers(decisions);
+      }
+      if (agentStopRequested) return;
+      if (blockers.length) {
+        const message = 'Fill these in — here or on the page — then continue.';
+        renderApplyResults(result, {
+          state: 'paused', message, blockers,
+          onContinue: () => agentContinue(),
+          onStop: () => agentStop(),
+        });
+        agentEmit({ kind: 'paused', message, blockers: blockers.map(b => b.label) });
+        return;
+      }
+      const counts = result.counts || {};
+      const filled = (counts.fill || 0) + (counts.document || 0);
+      currentView = 'agent';
+      if (agentView) {
+        agentView = Object.assign({}, agentView, {
+          status: 'running', message: `Filled ${filled} field${filled === 1 ? '' : 's'} — moving on…`,
+        });
+        drawAgent();
+      }
+      agentEmit({ kind: 'fill_done', filled });
+    } catch (err) {
+      console.error('[TailorCV] agent fill failed', err);
+      agentEmit({ kind: 'error', message: `Something went wrong while filling: ${(err && err.message) || err}` });
+    } finally {
+      agentFilling = false;
+      // An auto fill leaves the panel on its running view. Unless results took
+      // over, the agent's next view must not be held off by it.
+      if (currentView === 'running' && !(auto && auto.active && !auto.paused)) currentView = 'agent';
+    }
+  }
+
+  async function renderAgentView(view) {
+    if (!view) return;
+    agentView = view;
+    // The form's own results (a pause on its blockers, Workday's Review) say
+    // more than the step log, and a fill in progress draws its own progress.
+    if (view.pauseSource === 'fill' && currentView === 'results') return;
+    if (currentView === 'running') return;
+    if (!document.getElementById('tailorcv-sidebar')) await createPanel();
+    if (sb && launcher && AGENT_OWNING.includes(view.status)) {
+      sb.classList.remove('tcv-collapsed');
+      launcher.classList.remove('tcv-visible');
+    }
+    drawAgent();
+  }
+
+  async function handleAgentMessage(msg) {
+    switch (msg.type) {
+      case 'AGENT_PING':
+        return { ok: !!(AF && AF.agent), filling: agentFilling || !!(auto && auto.active && !auto.paused) };
+      case 'AGENT_SNAPSHOT':
+        if (!applyForm) await checkFrameForm();
+        return { snapshot: agentSnapshot() };
+      case 'AGENT_CLICK':
+        return AF.agent.click(msg.id, { oracle: isOracleFlow() });
+      case 'AGENT_FILL':
+        if (agentFilling || applyBusy) return { started: false, error: 'A fill is already running on this page.' };
+        agentStopRequested = false;
+        agentFill();
+        return { started: true };
+      case 'AGENT_STOP_FILL':
+        agentStopRequested = true;
+        if (auto && auto.active) stopAutoApply();
+        return { ok: true };
+      case 'AGENT_RENDER':
+        await renderAgentView(msg.run);
+        return { ok: true };
+      default:
+        return null;
+    }
+  }
+
   // A run's timing as flat analytics properties. Field labels stay in the
   // console: only the slowest field's kind and duration are sent.
   function autofillTimingProps(timing) {
@@ -3403,7 +3568,7 @@
       // of "needs your answer" and into "filled" without re-running anything.
       // A paused auto-apply re-reads what is still blocking.
       onRefresh: () => renderApplyResults(result, autoInfo && autoInfo.state === 'paused'
-        ? autoBanner('paused', autoInfo.message, AF.pageBlockers(result.decisions || []))
+        ? Object.assign({}, autoInfo, { blockers: AF.pageBlockers(result.decisions || []) })
         : autoInfo),
       auto: autoInfo || null,
       onOpenProfile: () => window.open(PROFILE_URL, '_blank'),
@@ -3441,6 +3606,7 @@
 
   function renderJobFromPage(attempt = 0, gen = ++extractGen) {
     if (gen !== extractGen) return;   // a newer page took over
+    if (agentOwnsPanel()) { drawAgent(); return; }
     if (quotaExceeded) { renderUpgradePrompt(); return; }
 
     // Checked before extraction so renderReady() knows whether to offer the
@@ -3608,6 +3774,18 @@
     }, 1800);
   }
 
+  if (AF && AF.agent) {
+    setTimeout(async () => {
+      try {
+        const res = await sendMessage({ type: 'AGENT_STATUS' });
+        const view = res && res.data;
+        if (view && ['running', 'filling', 'paused'].includes(view.status)) renderAgentView(view);
+      } catch (err) {
+        console.warn('[TailorCV] could not read the agent run —', err && err.message);
+      }
+    }, 1000);
+  }
+
   // These boards are client-routed SPAs — re-read the page when the URL changes.
   //
   // Driven from THREE places, all funnelling into handleUrlChange(), which is
@@ -3657,6 +3835,17 @@
   window.addEventListener('hashchange', handleUrlChange);
   new MutationObserver(handleUrlChange)
     .observe(document.body, { childList: true, subtree: true });
+
+  // The apply agent's worker talks to this frame only (frameId 0) and waits for
+  // an answer, unlike the one-way messages below.
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (!msg || typeof msg.type !== 'string' || !msg.type.startsWith('AGENT_')) return undefined;
+    if (!AF || !AF.agent) { sendResponse({ error: 'no_agent' }); return undefined; }
+    handleAgentMessage(msg).then(
+      res => sendResponse(res || {}),
+      err => sendResponse({ error: String((err && err.message) || err) }));
+    return true;
+  });
 
   chrome.runtime.onMessage.addListener((msg) => {
     if (msg.type === 'TOGGLE_PANEL') {

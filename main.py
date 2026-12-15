@@ -103,6 +103,7 @@ from routers.billing import _get_region, check_required_config as _check_billing
 from routers.feedback import router as feedback_router
 from routers.job_dashboard import router as job_dashboard_router
 from routers.extension_autofill import router as extension_autofill_router
+from routers.extension_agent import router as extension_agent_router
 from routers.profile_page import router as profile_page_router
 from routers.marketing import router as marketing_router
 # Gigs feature disabled — import kept out so the route isn't registered.
@@ -195,6 +196,8 @@ async def csrf_middleware(request: Request, call_next):
         "/api/extension/autofill/plan",
         "/api/extension/autofill/answers",
         "/api/extension/autofill/answers/forget",
+        # The apply agent's one-decision-per-page call: same reasoning.
+        "/api/extension/agent/step",
         "/api/extension/apply-profile",
         "/api/extension/apply-answers",
         "/api/billing/razorpay/webhook",
@@ -486,6 +489,7 @@ app.include_router(billing_router)
 app.include_router(feedback_router)
 app.include_router(job_dashboard_router)
 app.include_router(extension_autofill_router)
+app.include_router(extension_agent_router)
 app.include_router(profile_page_router)
 app.include_router(marketing_router)
 # Campaign editor/sender at /admin/email. Local-only by design: whoever reaches it

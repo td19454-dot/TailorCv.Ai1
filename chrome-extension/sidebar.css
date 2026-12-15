@@ -1272,6 +1272,25 @@
 .tcv-af-auto-actions { display: flex !important; gap: 8px !important; flex-wrap: wrap !important; }
 .tcv-af-auto-actions .tcv-btn { flex: 1 1 auto !important; margin-bottom: 0 !important; }
 
+/* ── Apply agent: its step log ── */
+.tcv-agent-steps {
+  list-style: none !important;
+  margin: 0 0 10px !important;
+  padding: 0 !important;
+  font-size: 12px !important;
+  color: #cbd5e1 !important;
+}
+.tcv-agent-steps li {
+  display: flex !important;
+  gap: 8px !important;
+  padding: 4px 0 !important;
+  border-bottom: 1px solid rgba(148,163,184,0.12) !important;
+  line-height: 1.4 !important;
+}
+.tcv-agent-steps li:last-child { border-bottom: 0 !important; color: #e2e8f0 !important; }
+.tcv-agent-step-icon { flex: 0 0 16px !important; text-align: center !important; }
+.tcv-agent-step-why { display: block !important; color: #94a3b8 !important; font-size: 11px !important; }
+
 /* ── Job review form (Tailor tab on a page that only holds the application) ── */
 .tcv-review-banner {
   padding: 12px 14px !important;

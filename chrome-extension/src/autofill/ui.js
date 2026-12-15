@@ -179,7 +179,8 @@ export function renderReady(body, form, ctx, handlers, extra) {
         </div>` : `
         <button class="tcv-btn tcv-btn-start tcv-btn-cta" id="tcvAfFillBtn">${page > 1
           ? 'Autofill this page' : 'Autofill this application'} <span aria-hidden="true">▸</span></button>
-        ${form && (form.ats === 'workday' || form.ats === 'oracle') && handlers.onAutoApply ? `
+        ${handlers.onAgent && !(form && (form.ats === 'workday' || form.ats === 'oracle')) ? `
+        <button class="tcv-btn tcv-btn-outline-accent" id="tcvAfAgentBtn">⏩ Apply with agent</button>` : form && (form.ats === 'workday' || form.ats === 'oracle') && handlers.onAutoApply ? `
         <button class="tcv-btn tcv-btn-outline-accent" id="tcvAfAutoBtn">⏩ Auto-apply all pages</button>` : ''}`}
       <button class="tcv-btn tcv-btn-outline-accent" id="tcvAfTailorBtn"><svg class="tcv-ico" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/></svg>Tailor my resume for this job</button>
     </div>`;
@@ -188,6 +189,8 @@ export function renderReady(body, form, ctx, handlers, extra) {
   if (fill) fill.addEventListener('click', () => handlers.onFill());
   const auto = body.querySelector('#tcvAfAutoBtn');
   if (auto) auto.addEventListener('click', () => handlers.onAutoApply());
+  const agent = body.querySelector('#tcvAfAgentBtn');
+  if (agent) agent.addEventListener('click', () => handlers.onAgent());
   const tailor = body.querySelector('#tcvAfTailorBtn');
   if (tailor) tailor.addEventListener('click', (e) => { e.preventDefault(); handlers.onTailor(); });
   bindLink(body, '#tcvAfProfileLink', handlers.onOpenProfile);
@@ -581,6 +584,64 @@ export function renderRunning(body, phase, auto) {
       stop.textContent = 'Stopping after this page…';
       auto.onStop();
     });
+  }
+}
+
+const AGENT_TITLE = {
+  running: '⏩ Applying',
+  filling: '⏩ Applying — filling this page',
+  paused: '⏸ Paused — needs you',
+  done: '✓ Ready to submit',
+  stopped: 'Agent stopped',
+  moved: '↗ Continuing in another tab',
+};
+
+const AGENT_ICON = {
+  start: '▸', click: '↳', open: '↗', fill: '✎', filled: '✓', note: '·', pause: '⏸',
+  continue: '▸', done: '✓', stop: '■',
+};
+
+/**
+ * The apply agent's view: where it is, what it did, and Stop / Continue.
+ * `run` is policy.publicView() from the background worker.
+ */
+export function renderAgent(body, run, handlers) {
+  const state = (run && run.status) || 'running';
+  const steps = (run && run.steps) || [];
+  const job = (run && run.job) || {};
+  const live = state === 'running' || state === 'filling';
+  const blockers = (run && run.blockers) || [];
+  body.innerHTML = `
+    <div class="tcv-af-panel">
+      <div class="tcv-af-auto tcv-af-auto-${esc(state === 'filling' ? 'running' : state)}" id="tcvAgentCard">
+        <div class="tcv-af-auto-title">${esc(AGENT_TITLE[state] || AGENT_TITLE.running)}</div>
+        ${job.role ? `<div class="tcv-af-auto-msg">${esc(job.role)}${job.company ? ` · ${esc(job.company)}` : ''}</div>` : ''}
+        ${run && run.message ? `<div class="tcv-af-auto-msg" id="tcvAgentMsg">${esc(run.message)}</div>` : ''}
+        ${blockers.length ? `<ul class="tcv-af-auto-list">${blockers.map(b => `<li>${esc(b)}</li>`).join('')}</ul>` : ''}
+        ${state === 'paused' ? `
+          <div class="tcv-af-auto-actions">
+            <button class="tcv-btn tcv-btn-start tcv-btn-cta" id="tcvAgentContinue">Continue ▸</button>
+            <button class="tcv-btn tcv-btn-outline-accent" id="tcvAgentStop">Stop</button>
+          </div>` : live ? `
+          <div class="tcv-af-auto-actions">
+            <button class="tcv-btn tcv-btn-outline-accent" id="tcvAgentStop">Stop</button>
+          </div>` : ''}
+      </div>
+      ${steps.length ? `<ol class="tcv-agent-steps">${steps.map(s => `
+        <li><span class="tcv-agent-step-icon" aria-hidden="true">${esc(AGENT_ICON[s.kind] || '·')}</span>
+          <span>${esc(s.label)}${s.detail ? `<span class="tcv-agent-step-why">${esc(s.detail)}</span>` : ''}</span></li>`).join('')}
+      </ol>` : ''}
+      <div class="tcv-af-note tcv-af-note-quiet">
+        The agent never submits. It stops at the review page, and you click Submit.
+      </div>
+    </div>`;
+  const go = body.querySelector('#tcvAgentContinue');
+  if (go && handlers.onContinue) {
+    go.addEventListener('click', () => { go.disabled = true; handlers.onContinue(); });
+  }
+  const stop = body.querySelector('#tcvAgentStop');
+  if (stop && handlers.onStop) {
+    stop.addEventListener('click', () => { stop.disabled = true; handlers.onStop(); });
   }
 }
 

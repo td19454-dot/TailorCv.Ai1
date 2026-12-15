@@ -11,7 +11,7 @@
     const txt = (n) => n && n.textContent ? n.textContent.replace(/\s+/g, " ").trim() : "";
     const attr = (n, a) => (n && n.getAttribute && n.getAttribute(a) || "").trim();
     const isEditable = (n) => !!n && (n.isContentEditable === true || n.hasAttribute && n.hasAttribute("contenteditable") && attr(n, "contenteditable").toLowerCase() !== "false");
-    function resolve(pair) {
+    function resolve2(pair) {
       if (!pair || !pair[1]) return null;
       const kind = pair[0], sel = pair[1];
       const byXPath = () => {
@@ -600,7 +600,7 @@
       return { elements: els, opaqueHosts, shadowRoots };
     }
     function describe(pair) {
-      const node = resolve(pair);
+      const node = resolve2(pair);
       if (!node) return null;
       return describeEl(control(node));
     }
@@ -818,13 +818,13 @@
     for (const opt of list) {
       const normLabel = normalizeOptionText(optLabel(opt));
       if (!normLabel) continue;
-      let score = Math.max(
+      let score2 = Math.max(
         similarity(normValue, normLabel),
         containmentScore(normValue, normLabel)
       );
-      if (score > bestScore) {
+      if (score2 > bestScore) {
         best = opt;
-        bestScore = score;
+        bestScore = score2;
       }
     }
     return bestScore >= OPTION_MATCH_THRESHOLD ? best : null;
@@ -1391,7 +1391,18 @@ what when where which who will with would you your now future
     // were the same mistake waiting to happen.
     {
       key: "current_job_title",
-      labels: ["current title", "current job title", "current role", "job title", "most recent title", "occupation", "professional title", "current designation", "designation", "current position"],
+      labels: [
+        "current title",
+        "current job title",
+        "current role",
+        "job title",
+        "most recent title",
+        "occupation",
+        "professional title",
+        "current designation",
+        "designation",
+        "current position"
+      ],
       only: NAME_FIELD_WORDS.concat(["job", "title", "role", "position", "designation", "occupation", "company", "employer", "professional", "your"])
     },
     {
@@ -1970,7 +1981,7 @@ what when where which who will with would you your now future
     const visible = elements.filter(isVisible);
     const choices = choiceGroups(el).length;
     if (visible.length + choices < 2) return null;
-    let score = visible.length + choices;
+    let score2 = visible.length + choices;
     const has = (sel) => {
       try {
         return !!el.querySelector(sel);
@@ -1978,13 +1989,13 @@ what when where which who will with would you your now future
         return false;
       }
     };
-    if (has('input[type="email"]') || has('input[type="tel"]')) score += 3;
-    if (has('input[type="file"]')) score += 3;
-    if (has('button[type="submit"], input[type="submit"]')) score += 2;
-    if ((el.tagName || "").toLowerCase() === "form") score += 2;
+    if (has('input[type="email"]') || has('input[type="tel"]')) score2 += 3;
+    if (has('input[type="file"]')) score2 += 3;
+    if (has('button[type="submit"], input[type="submit"]')) score2 += 2;
+    if ((el.tagName || "").toLowerCase() === "form") score2 += 2;
     const automation = el.getAttribute && el.getAttribute("data-automation-id") || "";
-    if (/applyFlow/i.test(automation)) score += 4;
-    return { root: el, score, fields: visible, opaqueHosts };
+    if (/applyFlow/i.test(automation)) score2 += 4;
+    return { root: el, score: score2, fields: visible, opaqueHosts };
   }
   var APPLY_URL_RE = new RegExp([
     /\/apply(\/|$|\?)/.source,
@@ -3001,7 +3012,7 @@ what when where which who will with would you your now future
   }
   function waitForOptions(stale, timeout, el) {
     const skip = stale || /* @__PURE__ */ new Set();
-    return new Promise((resolve) => {
+    return new Promise((resolve2) => {
       const doc = globalThis.document;
       const p = probe();
       const read = () => {
@@ -3017,7 +3028,7 @@ what when where which who will with would you your now future
       };
       const immediate = read();
       if (immediate.length) {
-        resolve(immediate);
+        resolve2(immediate);
         return;
       }
       let done2 = false;
@@ -3029,7 +3040,7 @@ what when where which who will with would you your now future
         } catch (e) {
         }
         clearTimeout(timer);
-        resolve(labels);
+        resolve2(labels);
       };
       const obs = new globalThis.MutationObserver(() => {
         const labels = read();
@@ -3544,10 +3555,10 @@ Zimbabwe|Zimbabwean
     let best = null, bestScore = 0;
     for (const v of entry && entry.variants || []) {
       if (!v || !v.options || !v.options.length) continue;
-      const score = kindScore(v.options, labels);
-      if (score >= SAME_KIND && score >= bestScore) {
+      const score2 = kindScore(v.options, labels);
+      if (score2 >= SAME_KIND && score2 >= bestScore) {
         best = v;
-        bestScore = score;
+        bestScore = score2;
       }
     }
     return best;
@@ -3591,7 +3602,7 @@ Zimbabwe|Zimbabwean
     const baseBank = ctx && ctx.answerBank || {};
     const employer = String(ctx && ctx.jobCompany || "");
     const answered = server && server.answers || {};
-    const registry = state2 && state2.registry || {};
+    const registry2 = state2 && state2.registry || {};
     const userEdited = new Set(state2 && state2.userEdited || []);
     return (rows || []).map((row, position) => {
       const d = base(row);
@@ -3601,8 +3612,8 @@ Zimbabwe|Zimbabwean
       if (userEdited.has(row.key)) {
         return done(d, SKIP, "", "", 0, "you edited this");
       }
-      if (row.key && registry[row.key] !== void 0 && row.filled && !row.invalid) {
-        return done(d, SKIP, registry[row.key], "profile", 1, "already filled");
+      if (row.key && registry2[row.key] !== void 0 && row.filled && !row.invalid) {
+        return done(d, SKIP, registry2[row.key], "profile", 1, "already filled");
       }
       if (!row.readable) {
         return done(d, SKIP, "", "", 0, "could not read this field");
@@ -3638,8 +3649,8 @@ Zimbabwe|Zimbabwean
       }
       const additiveSkills = row.multiPrompt && (matchFieldKey(row.label) || {}).key === "top_skills";
       const ownEntry = row.filledByForm ? entryAnswer(row, ctx) : null;
-      const sameText = (a, b) => String(a || "").replace(/\s+/g, " ").trim().toLowerCase() === String(b || "").replace(/\s+/g, " ").trim().toLowerCase();
-      const replaceFormRead = !!(ownEntry && ownEntry.value && row.kind !== "checkbox" && !sameText(ownEntry.value, row.value));
+      const sameText2 = (a, b) => String(a || "").replace(/\s+/g, " ").trim().toLowerCase() === String(b || "").replace(/\s+/g, " ").trim().toLowerCase();
+      const replaceFormRead = !!(ownEntry && ownEntry.value && row.kind !== "checkbox" && !sameText2(ownEntry.value, row.value));
       if (row.filled && !row.invalid && !additiveSkills && !replaceFormRead) {
         return done(d, SKIP, row.value, "", 0, "already filled in");
       }
@@ -3653,7 +3664,7 @@ Zimbabwe|Zimbabwean
           namedField.value,
           "profile",
           0.95,
-          replaceFormRead ? `from your profile — the form had read "${truncate(row.value, 40)}" from your resume` : ""
+          replaceFormRead ? `from your profile \u2014 the form had read "${truncate(row.value, 40)}" from your resume` : ""
         );
       }
       if (row.block) {
@@ -4077,7 +4088,7 @@ Zimbabwe|Zimbabwean
     const part = m[3].toLowerCase();
     const own = (v, what) => {
       if (String(v || "").trim()) return { value: String(v).trim() };
-      const why = `no ${what} saved for this entry — add it in your profile, or fill it in here`;
+      const why = `no ${what} saved for this entry \u2014 add it in your profile, or fill it in here`;
       return row.required ? { ask: why } : { skip: why };
     };
     const date = (iso, what) => own(monthSlashYear(iso), what);
@@ -6067,13 +6078,13 @@ ${lines.join("\n")}`;
     return false;
   }
   function waitForOptions2(el, timeout) {
-    return new Promise((resolve) => {
+    return new Promise((resolve2) => {
       const doc = el.ownerDocument || globalThis.document;
       const startedAt = Date.now();
       const immediate = visibleOptionNodes2(doc, el);
       if (immediate.length) {
         noteWait("list", timeout, startedAt, false);
-        resolve(immediate);
+        resolve2(immediate);
         return;
       }
       let settled = false;
@@ -6087,7 +6098,7 @@ ${lines.join("\n")}`;
         clearTimeout(timer);
         const nodes = visibleOptionNodes2(doc, el);
         noteWait("list", timeout, startedAt, !nodes.length);
-        resolve(nodes);
+        resolve2(nodes);
       };
       const obs = new globalThis.MutationObserver(() => {
         if (visibleOptionNodes2(doc, el).length) finish();
@@ -6306,16 +6317,16 @@ ${lines.join("\n")}`;
     return idx;
   }
   function skillResultFor(want, labels) {
-    const norm = (s) => normalizeOptionText(s);
-    const bare = (s) => norm(String(s || "").replace(/\([^)]*\)/g, " "));
-    const notes = (s) => (String(s || "").match(/\(([^)]*)\)/g) || []).map((n) => norm(n.slice(1, -1)));
-    const w = norm(want), wBare = bare(want);
+    const norm3 = (s) => normalizeOptionText(s);
+    const bare = (s) => norm3(String(s || "").replace(/\([^)]*\)/g, " "));
+    const notes = (s) => (String(s || "").match(/\(([^)]*)\)/g) || []).map((n) => norm3(n.slice(1, -1)));
+    const w = norm3(want), wBare = bare(want);
     if (!w) return -1;
     const tests = [
-      (t) => norm(t) === w,
+      (t) => norm3(t) === w,
       (t) => bare(t) === w,
       (t) => notes(t).includes(w),
-      (t) => !!wBare && (bare(t) === wBare || norm(t) === wBare)
+      (t) => !!wBare && (bare(t) === wBare || norm3(t) === wBare)
     ];
     for (const test of tests) {
       const idx = labels.findIndex(test);
@@ -6975,14 +6986,14 @@ ${lines.join("\n")}`;
     const t = norm2(text);
     const years = new Set(String(text).match(/\b(19|20)\d{2}\b/g) || []);
     const scored = (entries || []).map((e, i) => {
-      let score = 0;
+      let score2 = 0;
       const name = norm2(kind === "education" ? e.school : e.company);
-      if (name && t.includes(name)) score += 3;
-      if (kind === "experience" && e.title && t.includes(norm2(e.title))) score += 3;
+      if (name && t.includes(name)) score2 += 3;
+      if (kind === "experience" && e.title && t.includes(norm2(e.title))) score2 += 3;
       const yearOf2 = (v) => (String(v || "").match(/\b(19|20)\d{2}\b/) || [])[0];
-      if (yearOf2(e.to) && years.has(yearOf2(e.to))) score += 2;
-      if (yearOf2(e.from) && years.has(yearOf2(e.from))) score += 1;
-      return { e, i, score };
+      if (yearOf2(e.to) && years.has(yearOf2(e.to))) score2 += 2;
+      if (yearOf2(e.from) && years.has(yearOf2(e.from))) score2 += 1;
+      return { e, i, score: score2 };
     }).sort((a, b) => b.score - a.score);
     if (!scored.length || scored[0].score < 2) return null;
     if (scored[1] && scored[1].score === scored[0].score) return null;
@@ -7053,13 +7064,13 @@ ${lines.join("\n")}`;
         } catch (e) {
         }
       }
-      const click = new globalThis.MouseEvent("click", { bubbles: true, cancelable: true, view: globalThis.window || null });
+      const click2 = new globalThis.MouseEvent("click", { bubbles: true, cancelable: true, view: globalThis.window || null });
       const cancelDefault = (e) => {
-        if (e === click) e.preventDefault();
+        if (e === click2) e.preventDefault();
       };
       doc.defaultView.addEventListener("click", cancelDefault);
       try {
-        el.dispatchEvent(click);
+        el.dispatchEvent(click2);
       } finally {
         doc.defaultView.removeEventListener("click", cancelDefault);
       }
@@ -7735,13 +7746,13 @@ ${lines.join("\n")}`;
   var clock = startClock();
   var extensionReloaded = false;
   function send(msg) {
-    return new Promise((resolve) => {
+    return new Promise((resolve2) => {
       try {
-        globalThis.chrome.runtime.sendMessage(msg, (res) => resolve(res || {}));
+        globalThis.chrome.runtime.sendMessage(msg, (res) => resolve2(res || {}));
       } catch (e) {
         const error = String(e && e.message || e);
         if (/context invalidated/i.test(error)) extensionReloaded = true;
-        resolve({ error });
+        resolve2({ error });
       }
     });
   }
@@ -8174,8 +8185,8 @@ ${lines.join("\n")}`;
     let timer = null;
     const res = await Promise.race([
       send({ type: "JOB_COUNTRY", url }),
-      new Promise((resolve) => {
-        timer = setTimeout(() => resolve({}), JOB_COUNTRY_WAIT_MS);
+      new Promise((resolve2) => {
+        timer = setTimeout(() => resolve2({}), JOB_COUNTRY_WAIT_MS);
       })
     ]);
     clearTimeout(timer);
@@ -8284,7 +8295,7 @@ ${lines.join("\n")}`;
   function waitForQuiet(root) {
     const doc = root && root.ownerDocument || globalThis.document;
     const target = doc && doc.body || root;
-    return new Promise((resolve) => {
+    return new Promise((resolve2) => {
       const start = Date.now();
       let last = start;
       let obs = null;
@@ -8306,7 +8317,7 @@ ${lines.join("\n")}`;
             if (obs) obs.disconnect();
           } catch (e) {
           }
-          resolve({ ms: waited, capped });
+          resolve2({ ms: waited, capped });
           return;
         }
         setTimeout(tick, 100);
@@ -8770,6 +8781,7 @@ ${lines.join("\n")}`;
     displayDate: () => displayDate,
     highlight: () => highlight,
     jumpTo: () => jumpTo,
+    renderAgent: () => renderAgent,
     renderReady: () => renderReady,
     renderResults: () => renderResults,
     renderRunning: () => renderRunning,
@@ -8914,7 +8926,8 @@ ${lines.join("\n")}`;
           You've used your free autofills. <a href="#" id="tcvAfUpgrade">Upgrade to Pro \u2192</a>
         </div>` : `
         <button class="tcv-btn tcv-btn-start tcv-btn-cta" id="tcvAfFillBtn">${page > 1 ? "Autofill this page" : "Autofill this application"} <span aria-hidden="true">\u25B8</span></button>
-        ${form && (form.ats === "workday" || form.ats === "oracle") && handlers.onAutoApply ? `
+        ${handlers.onAgent && !(form && (form.ats === "workday" || form.ats === "oracle")) ? `
+        <button class="tcv-btn tcv-btn-outline-accent" id="tcvAfAgentBtn">\u23E9 Apply with agent</button>` : form && (form.ats === "workday" || form.ats === "oracle") && handlers.onAutoApply ? `
         <button class="tcv-btn tcv-btn-outline-accent" id="tcvAfAutoBtn">\u23E9 Auto-apply all pages</button>` : ""}`}
       <button class="tcv-btn tcv-btn-outline-accent" id="tcvAfTailorBtn"><svg class="tcv-ico" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/></svg>Tailor my resume for this job</button>
     </div>`;
@@ -8922,6 +8935,8 @@ ${lines.join("\n")}`;
     if (fill) fill.addEventListener("click", () => handlers.onFill());
     const auto = body.querySelector("#tcvAfAutoBtn");
     if (auto) auto.addEventListener("click", () => handlers.onAutoApply());
+    const agent = body.querySelector("#tcvAfAgentBtn");
+    if (agent) agent.addEventListener("click", () => handlers.onAgent());
     const tailor = body.querySelector("#tcvAfTailorBtn");
     if (tailor) tailor.addEventListener("click", (e) => {
       e.preventDefault();
@@ -8961,7 +8976,7 @@ ${lines.join("\n")}`;
         we can't read \u2014 check those by hand.</div>` : ""}
       <div id="tcvAfBody">${GROUPS.map((g) => groupHtml(g, decisions)).join("")}</div>
       ${handlers.onNext ? `<div class="tcv-af-next-bar">
-        <button class="tcv-btn tcv-btn-start tcv-btn-cta" id="tcvAfNext">Continue to the next page <span aria-hidden="true">▸</span></button>
+        <button class="tcv-btn tcv-btn-start tcv-btn-cta" id="tcvAfNext">Continue to the next page <span aria-hidden="true">\u25B8</span></button>
       </div>` : ""}
     </div>`;
     const bar = body.querySelector(".tcv-af-sum-bar span");
@@ -8970,11 +8985,11 @@ ${lines.join("\n")}`;
     if (nextBtn) {
       nextBtn.addEventListener("click", async () => {
         nextBtn.disabled = true;
-        nextBtn.textContent = "Moving to the next page…";
+        nextBtn.textContent = "Moving to the next page\u2026";
         const res = await handlers.onNext();
         if (!res || !res.ok) {
           nextBtn.disabled = false;
-          nextBtn.innerHTML = 'Continue to the next page <span aria-hidden="true">▸</span>';
+          nextBtn.innerHTML = 'Continue to the next page <span aria-hidden="true">\u25B8</span>';
         }
       });
     }
@@ -9175,43 +9190,6 @@ ${lines.join("\n")}`;
       });
     }
   }
-  function offerToRemember(body, result, handlers) {
-    const decisions = result.decisions || [];
-    const local = !!(decisions.length && decisions[0].row);
-    const learnable = result.learnable || (local ? learnableAnswers(decisions) : []);
-    if (!learnable.length) return;
-    const host = body.querySelector("#tcvAfBody");
-    if (!host) return;
-    const box = globalThis.document.createElement("div");
-    box.className = "tcv-af-group";
-    box.innerHTML = `
-    <div class="tcv-af-group-title">Remember for next time \xB7 ${learnable.length}</div>
-    <div class="tcv-af-row">
-      <div class="tcv-af-row-src">
-        You answered ${learnable.length} question${learnable.length === 1 ? "" : "s"} we
-        didn't have. Save ${learnable.length === 1 ? "it" : "them"} for future applications?
-      </div>
-      <div class="tcv-af-row-value">${learnable.map((l) => esc(truncate2(l.question, 70))).join("<br>")}</div>
-      <button class="tcv-btn tcv-btn-outline" id="tcvAfRemember">Save ${learnable.length === 1 ? "answer" : "answers"}</button>
-    </div>`;
-    host.appendChild(box);
-    const btn = box.querySelector("#tcvAfRemember");
-    btn.addEventListener("click", async () => {
-      btn.disabled = true;
-      btn.textContent = "Saving\u2026";
-      const res = !local && handlers && handlers.onRemember ? await handlers.onRemember(learnable) : await rememberAnswers(learnable);
-      if (res && res.saved) {
-        btn.textContent = `\u2713 Saved ${res.saved}`;
-        return;
-      }
-      btn.textContent = "Could not save";
-      const why = res && res.error ? res.error : res && res.rejected ? "We don't store answers to sensitive questions \u2014 set these in your profile." : "Nothing was saved.";
-      const note2 = globalThis.document.createElement("div");
-      note2.className = "tcv-af-row-src";
-      note2.textContent = why;
-      btn.after(note2);
-    });
-  }
   var SCAN_DOC = `<div class="tcv-af-doc" role="progressbar" aria-label="Scanning">
   <i class="tcv-af-doc-h"></i>
   <i class="tcv-af-doc-l"></i><i class="tcv-af-doc-l"></i><i class="tcv-af-doc-l tcv-af-doc-s"></i>
@@ -9233,6 +9211,71 @@ ${lines.join("\n")}`;
         stop.disabled = true;
         stop.textContent = "Stopping after this page\u2026";
         auto.onStop();
+      });
+    }
+  }
+  var AGENT_TITLE = {
+    running: "\u23E9 Applying",
+    filling: "\u23E9 Applying \u2014 filling this page",
+    paused: "\u23F8 Paused \u2014 needs you",
+    done: "\u2713 Ready to submit",
+    stopped: "Agent stopped",
+    moved: "\u2197 Continuing in another tab"
+  };
+  var AGENT_ICON = {
+    start: "\u25B8",
+    click: "\u21B3",
+    open: "\u2197",
+    fill: "\u270E",
+    filled: "\u2713",
+    note: "\xB7",
+    pause: "\u23F8",
+    continue: "\u25B8",
+    done: "\u2713",
+    stop: "\u25A0"
+  };
+  function renderAgent(body, run, handlers) {
+    const state2 = run && run.status || "running";
+    const steps = run && run.steps || [];
+    const job = run && run.job || {};
+    const live = state2 === "running" || state2 === "filling";
+    const blockers = run && run.blockers || [];
+    body.innerHTML = `
+    <div class="tcv-af-panel">
+      <div class="tcv-af-auto tcv-af-auto-${esc(state2 === "filling" ? "running" : state2)}" id="tcvAgentCard">
+        <div class="tcv-af-auto-title">${esc(AGENT_TITLE[state2] || AGENT_TITLE.running)}</div>
+        ${job.role ? `<div class="tcv-af-auto-msg">${esc(job.role)}${job.company ? ` \xB7 ${esc(job.company)}` : ""}</div>` : ""}
+        ${run && run.message ? `<div class="tcv-af-auto-msg" id="tcvAgentMsg">${esc(run.message)}</div>` : ""}
+        ${blockers.length ? `<ul class="tcv-af-auto-list">${blockers.map((b) => `<li>${esc(b)}</li>`).join("")}</ul>` : ""}
+        ${state2 === "paused" ? `
+          <div class="tcv-af-auto-actions">
+            <button class="tcv-btn tcv-btn-start tcv-btn-cta" id="tcvAgentContinue">Continue \u25B8</button>
+            <button class="tcv-btn tcv-btn-outline-accent" id="tcvAgentStop">Stop</button>
+          </div>` : live ? `
+          <div class="tcv-af-auto-actions">
+            <button class="tcv-btn tcv-btn-outline-accent" id="tcvAgentStop">Stop</button>
+          </div>` : ""}
+      </div>
+      ${steps.length ? `<ol class="tcv-agent-steps">${steps.map((s) => `
+        <li><span class="tcv-agent-step-icon" aria-hidden="true">${esc(AGENT_ICON[s.kind] || "\xB7")}</span>
+          <span>${esc(s.label)}${s.detail ? `<span class="tcv-agent-step-why">${esc(s.detail)}</span>` : ""}</span></li>`).join("")}
+      </ol>` : ""}
+      <div class="tcv-af-note tcv-af-note-quiet">
+        The agent never submits. It stops at the review page, and you click Submit.
+      </div>
+    </div>`;
+    const go = body.querySelector("#tcvAgentContinue");
+    if (go && handlers.onContinue) {
+      go.addEventListener("click", () => {
+        go.disabled = true;
+        handlers.onContinue();
+      });
+    }
+    const stop = body.querySelector("#tcvAgentStop");
+    if (stop && handlers.onStop) {
+      stop.addEventListener("click", () => {
+        stop.disabled = true;
+        handlers.onStop();
       });
     }
   }
@@ -9372,6 +9415,368 @@ ${lists.join("\n")}` : "");
     return text;
   }
 
+  // src/agent/apply.js
+  var APPLY_SELECTORS = [
+    ".jobs-apply-button",
+    // LinkedIn (both <a> and <button> variants)
+    "[data-live-test-job-apply-button]",
+    ".jobs-s-apply a",
+    ".jobs-s-apply button",
+    "#indeedApplyButton",
+    '[data-testid="indeedApplyButton"]',
+    "#applyButtonLinkContainer a",
+    // Indeed "Apply on company site"
+    '[data-automation-id="adventureButton"]',
+    // Workday
+    'a[href*="/apply"]'
+  ];
+  var APPLY_TEXT = /^\s*(easy\s+)?apply(\s+now|\s+on\s+company\s+(site|website)|\s+for\s+this\s+(job|position|role)|\s+manually|\s+here|\s+today)?\s*$/i;
+  var EASY_APPLY = /\beasy\s+apply\b/i;
+  var OWN_UI2 = "#tailorcv-sidebar, #tailorcv-launcher";
+  function controlName(el) {
+    if (!el) return "";
+    const text = (el.textContent || "").replace(/\s+/g, " ").trim();
+    const aria = (el.getAttribute && (el.getAttribute("aria-label") || "")).replace(/\s+/g, " ").trim();
+    const value = el.tagName === "INPUT" ? String(el.value || "").trim() : "";
+    return text || aria || value || (el.getAttribute && el.getAttribute("title") || "").trim();
+  }
+  function unwrapRedirect(href, base2) {
+    try {
+      const u = new URL(href, base2 || globalThis.location.href);
+      if (/\/(safety\/go|redir\/redirect|redirect)\/?$/i.test(u.pathname)) {
+        const inner = u.searchParams.get("url") || u.searchParams.get("u");
+        if (inner) return new URL(inner).href;
+      }
+      return u.href;
+    } catch (_) {
+      return null;
+    }
+  }
+  function laidOut(el) {
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  }
+  function isEasyApplyControl(el) {
+    return EASY_APPLY.test(controlName(el)) || EASY_APPLY.test(el.getAttribute("aria-label") || "");
+  }
+  function applyCandidates(doc, opts) {
+    const d = doc || globalThis.document;
+    const skipEasy = !!(opts && opts.skipEasyApply);
+    const seen = /* @__PURE__ */ new Set();
+    const out = [];
+    const add = (el) => {
+      if (!el || seen.has(el) || el.closest && el.closest(OWN_UI2)) return;
+      seen.add(el);
+      if (skipEasy && isEasyApplyControl(el)) return;
+      out.push(el);
+    };
+    APPLY_SELECTORS.forEach((sel) => {
+      try {
+        d.querySelectorAll(sel).forEach(add);
+      } catch (_) {
+      }
+    });
+    d.querySelectorAll('a[href], button, [role="button"]').forEach((el) => {
+      if (APPLY_TEXT.test(el.textContent || "") || APPLY_TEXT.test(el.getAttribute("aria-label") || "")) add(el);
+    });
+    return out;
+  }
+  function easyApplyOnly(doc) {
+    const d = doc || globalThis.document;
+    const all = applyCandidates(d);
+    return all.some(isEasyApplyControl) && !applyCandidates(d, { skipEasyApply: true }).length;
+  }
+  function findApplyTarget(doc, opts) {
+    const d = doc || globalThis.document;
+    const loc = d.defaultView && d.defaultView.location || globalThis.location;
+    const isVisible2 = opts && opts.isVisible || laidOut;
+    const candidates = applyCandidates(d, opts);
+    const visible = candidates.filter(isVisible2);
+    const pool = visible.length ? visible : candidates;
+    for (const el of pool) {
+      const a = el.tagName === "A" ? el : el.querySelector("a[href]");
+      const href = a && a.getAttribute("href");
+      if (!href || href.startsWith("#") || /^javascript:/i.test(href)) continue;
+      const url = unwrapRedirect(href, loc.href);
+      if (url && new URL(url).host !== loc.host) return { url, el };
+    }
+    return pool.length ? { button: pool[0], el: pool[0] } : null;
+  }
+
+  // src/agent/guard.js
+  var guard_exports = {};
+  __export(guard_exports, {
+    DANGER_TEXT: () => DANGER_TEXT,
+    FINISH_TEXT: () => FINISH_TEXT,
+    NEXT_TEXT: () => NEXT_TEXT,
+    SUBMIT_SELECTORS: () => SUBMIT_SELECTORS,
+    SUBMIT_TEXT: () => SUBMIT_TEXT,
+    isForbiddenClick: () => isForbiddenClick,
+    looksFinal: () => looksFinal
+  });
+  var SUBMIT_TEXT = /\bsubmit\b|\bsend\s+(my\s+|your\s+|the\s+)?application\b/i;
+  var FINISH_TEXT = /^\s*(finish|complete|confirm)\b|\b(finish|complete)\s+(my\s+|your\s+|the\s+)?application\b|\bconfirm\s+(and|&)\s+(apply|send)\b/i;
+  var DANGER_TEXT = /\b(sign\s*out|log\s*out|delete|withdraw|remove\s+(my\s+)?(application|profile|account)|cancel\s+(my\s+|this\s+|the\s+)?application|discard)\b/i;
+  var NEXT_TEXT = /^\s*(next|continue|proceed|save\s*(and|&)\s*continue|save\s*(and|&)\s*next|next\s+step|continue\s+to\s+next\s+step)\b/i;
+  var SUBMIT_SELECTORS = [
+    '[data-automation-id="pageFooterSubmitButton"]',
+    // Workday
+    '[data-automation-id="bottom-navigation-submit-button"]',
+    // Workday (newer footer)
+    ".apply-flow-pagination__submit-button"
+    // Oracle Candidate Experience
+  ];
+  var OWN_UI3 = "#tailorcv-sidebar, #tailorcv-launcher";
+  var EASY_APPLY_MODAL = '.jobs-easy-apply-modal, .jobs-easy-apply-content, [data-test-modal-id="easy-apply-modal"]';
+  var FILLABLE = 'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="image"]):not([type="reset"]), select, textarea';
+  function matchesAny(el, selectors) {
+    for (const sel of selectors) {
+      try {
+        if (el.matches(sel) || el.closest(sel)) return true;
+      } catch (_) {
+      }
+    }
+    return false;
+  }
+  function isForbiddenClick(el) {
+    if (!el || !el.closest) return "missing";
+    if (el.closest(OWN_UI3)) return "own_ui";
+    if (matchesAny(el, SUBMIT_SELECTORS)) return "submit";
+    const name = controlName(el);
+    const aria = el.getAttribute("aria-label") || "";
+    const words = `${name} ${aria}`;
+    if (SUBMIT_TEXT.test(words) || FINISH_TEXT.test(name)) return "submit";
+    if (EASY_APPLY.test(words) || el.closest(EASY_APPLY_MODAL)) return "easy_apply";
+    if (DANGER_TEXT.test(words)) return "danger";
+    if (APPLY_TEXT.test(name)) {
+      const form = el.closest("form");
+      if (form && form.querySelectorAll(FILLABLE).length >= 3) return "form_submit";
+    }
+    return "";
+  }
+  function looksFinal(elements) {
+    const list = elements || [];
+    const sends = list.some((e) => e.forbidden === "submit" || e.forbidden === "form_submit");
+    const moves = list.some((e) => !e.forbidden && NEXT_TEXT.test(e.text || e.aria || ""));
+    return sends && !moves;
+  }
+
+  // src/agent/snapshot.js
+  var MAX_ELEMENTS = 100;
+  var MAX_TEXT = 3e3;
+  var MAX_HEADINGS = 10;
+  var OWN_UI4 = "#tailorcv-sidebar, #tailorcv-launcher, #tailorcv-changes-frame";
+  var CLICKABLE = 'a[href], button, [role="button"], [role="link"], input[type="submit"], input[type="button"]';
+  var SKIP_TEXT_IN = "script, style, noscript, template, svg";
+  var DIALOG = 'dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"]';
+  var SIGN_IN = /\b(sign\s*in|log\s*in|create\s+(an\s+|your\s+)?account|sign\s*up|register)\b/i;
+  var CODE_HINT = /\b(otp|one[\s-]?time|verification\s+code|security\s+code|passcode|enter\s+(the\s+)?code)\b/i;
+  var registry = /* @__PURE__ */ new Map();
+  function clip(s, n) {
+    const t = String(s || "").replace(/\s+/g, " ").trim();
+    return t.length > n ? t.slice(0, n - 1) + "\u2026" : t;
+  }
+  function region(el) {
+    if (el.closest(DIALOG)) return "dialog";
+    if (el.closest('header, [role="banner"]')) return "header";
+    if (el.closest('nav, [role="navigation"]')) return "nav";
+    if (el.closest('footer, [role="contentinfo"]')) return "footer";
+    if (el.closest('main, [role="main"], article')) return "main";
+    return "";
+  }
+  function hrefInfo(el, loc) {
+    const a = el.tagName === "A" ? el : null;
+    const href = a && a.getAttribute("href");
+    if (!href || href.startsWith("#") || /^javascript:/i.test(href)) return { host: "", external: false };
+    const url = unwrapRedirect(href, loc.href);
+    if (!url) return { host: "", external: false };
+    try {
+      const host = new URL(url).host;
+      return { host, external: host !== loc.host, url };
+    } catch (_) {
+      return { host: "", external: false };
+    }
+  }
+  function score(e) {
+    let s = 0;
+    if (e.apply) s += 50;
+    if (NEXT_TEXT.test(e.text)) s += 40;
+    if (e.region === "dialog") s += 25;
+    if (e.region === "main") s += 10;
+    if (e.tag === "button" || e.tag === "input") s += 5;
+    if (e.region === "nav" || e.region === "footer" || e.region === "header") s -= 20;
+    if (e.forbidden) s += 15;
+    return s;
+  }
+  function visibleText(doc) {
+    const body = doc.body;
+    if (!body) return "";
+    const view = doc.defaultView || globalThis;
+    const walker = doc.createTreeWalker(body, view.NodeFilter.SHOW_TEXT);
+    const seenParent = /* @__PURE__ */ new Map();
+    let out = "";
+    let node;
+    while ((node = walker.nextNode()) && out.length < MAX_TEXT) {
+      const parent = node.parentElement;
+      if (!parent) continue;
+      const t = node.nodeValue.replace(/\s+/g, " ").trim();
+      if (!t) continue;
+      let ok = seenParent.get(parent);
+      if (ok === void 0) {
+        ok = !parent.closest(OWN_UI4) && !parent.closest(SKIP_TEXT_IN) && isNodeVisible(parent);
+        seenParent.set(parent, ok);
+      }
+      if (ok) out += (out ? " " : "") + t;
+    }
+    return out.slice(0, MAX_TEXT);
+  }
+  function visibleInputs(doc, sel) {
+    return [...doc.querySelectorAll(sel)].filter((el) => !el.closest(OWN_UI4) && isNodeVisible(el));
+  }
+  function hasCodeInput(doc) {
+    if (visibleInputs(doc, 'input[autocomplete="one-time-code"]').length) return true;
+    for (const el of visibleInputs(doc, 'input[type="text"], input[type="tel"], input[type="number"], input:not([type])')) {
+      const words = [el.name, el.id, el.getAttribute("aria-label"), el.getAttribute("placeholder")].join(" ");
+      if (CODE_HINT.test(words)) return true;
+    }
+    const singles = visibleInputs(doc, 'input[maxlength="1"]');
+    return singles.length >= 4;
+  }
+  function snapshot(doc) {
+    const d = doc || globalThis.document;
+    const loc = d.defaultView && d.defaultView.location || globalThis.location;
+    registry = /* @__PURE__ */ new Map();
+    const rows = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const el of d.querySelectorAll(CLICKABLE)) {
+      if (seen.has(el) || el.closest(OWN_UI4)) continue;
+      seen.add(el);
+      if (!isNodeVisible(el)) continue;
+      const text = clip(controlName(el), 80);
+      const aria = clip(el.getAttribute("aria-label") || "", 80);
+      if (!text && !aria) continue;
+      const link = hrefInfo(el, loc);
+      const e = {
+        el,
+        tag: el.tagName.toLowerCase(),
+        text,
+        aria: aria && aria !== text ? aria : "",
+        hrefHost: link.host,
+        external: link.external,
+        inForm: !!el.closest("form"),
+        inModal: !!el.closest(DIALOG),
+        region: region(el),
+        disabled: !!(el.disabled || el.getAttribute("aria-disabled") === "true"),
+        forbidden: isForbiddenClick(el),
+        apply: APPLY_TEXT.test(text) && !EASY_APPLY.test(text)
+      };
+      rows.push(e);
+    }
+    rows.sort((a, b) => score(b) - score(a));
+    const elements = rows.slice(0, MAX_ELEMENTS).map((e, i) => {
+      const id = `e${i + 1}`;
+      registry.set(id, e.el);
+      const { el, ...plain } = e;
+      return Object.assign({ id }, plain);
+    });
+    const headings = [];
+    for (const h of d.querySelectorAll('h1, h2, h3, [role="heading"]')) {
+      if (h.closest(OWN_UI4) || !isNodeVisible(h)) continue;
+      const t = clip(h.textContent, 100);
+      if (t && !headings.includes(t)) headings.push(t);
+      if (headings.length >= MAX_HEADINGS) break;
+    }
+    const password = visibleInputs(d, 'input[type="password"]').length > 0;
+    const headingWords = headings.join(" ");
+    const flags = {
+      password,
+      codeInput: hasCodeInput(d),
+      signIn: password || SIGN_IN.test(headingWords),
+      easyApplyOnly: /(^|\.)linkedin\.com$/i.test(loc.hostname) && easyApplyOnly(d),
+      looksFinal: looksFinal(elements)
+    };
+    return {
+      url: loc.href,
+      title: clip(d.title, 200),
+      headings,
+      text: visibleText(d),
+      elements,
+      flags
+    };
+  }
+  function resolve(id) {
+    const el = registry.get(String(id));
+    return el && el.isConnected ? el : null;
+  }
+
+  // src/agent/act.js
+  function pressLike(el) {
+    const view = el.ownerDocument && el.ownerDocument.defaultView || globalThis.window || null;
+    for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup"]) {
+      try {
+        el.dispatchEvent(new view.MouseEvent(type, { bubbles: true, cancelable: true, view }));
+      } catch (e) {
+      }
+    }
+    el.click();
+  }
+  function click(id, opts) {
+    const el = resolve(id);
+    if (!el) return { ok: false, error: "stale" };
+    const label = controlName(el).slice(0, 80);
+    const refused = isForbiddenClick(el);
+    if (refused) return { ok: false, refused, label };
+    if (el.disabled || el.getAttribute("aria-disabled") === "true") return { ok: false, error: "disabled", label };
+    const doc = el.ownerDocument || globalThis.document;
+    const loc = doc.defaultView && doc.defaultView.location || globalThis.location;
+    const a = el.tagName === "A" ? el : null;
+    const raw = a && a.getAttribute("href");
+    if (raw && !raw.startsWith("#") && !/^javascript:/i.test(raw)) {
+      const url = unwrapRedirect(raw, loc.href);
+      try {
+        if (url && new URL(url).host !== loc.host && /^https?:$/i.test(new URL(url).protocol)) {
+          return { ok: true, label, href: url };
+        }
+      } catch (_) {
+      }
+    }
+    try {
+      el.scrollIntoView({ block: "center" });
+    } catch (e) {
+    }
+    if (opts && opts.oracle) press(el);
+    else pressLike(el);
+    return { ok: true, label };
+  }
+
+  // src/agent/policy.js
+  var MAX_STEPS = 30;
+  var MAX_RUN_MS = 20 * 60 * 1e3;
+  var MSG = {
+    done: "Reached the review page. Check everything, then click Submit yourself.",
+    easyApply: "This job uses LinkedIn Easy Apply. The agent only handles applications on the company\u2019s own site \u2014 fill this one on LinkedIn.",
+    password: "Sign in or create your account on this page, then press Continue.",
+    code: "Enter the verification code you were sent, then press Continue.",
+    steps: `Stopped after ${MAX_STEPS} steps \u2014 check where the application is, then press Continue.`,
+    time: "This application has been running for 20 minutes \u2014 check where it is, then press Continue.",
+    stuck: "The page didn\u2019t change after the last clicks. Move it on by hand, then press Continue.",
+    repeat: "The agent was about to repeat a click that didn\u2019t help. Move the page on by hand, then press Continue.",
+    unsure: "The agent wasn\u2019t sure what to do on this page. Move it on by hand, then press Continue.",
+    noForm: "The agent expected a form here and found none. Move the page on by hand, then press Continue."
+  };
+  function urlNoHash(url) {
+    return String(url || "").split("#")[0];
+  }
+  function hash(s) {
+    let h = 5381;
+    for (let i = 0; i < s.length; i++) h = (h << 5) + h + s.charCodeAt(i) | 0;
+    return (h >>> 0).toString(36);
+  }
+  function fingerprint(snap) {
+    const els = (snap && snap.elements || []).slice(0, 15).map((e) => e.text || e.aria).join("/");
+    return hash(`${urlNoHash(snap && snap.url)}|${snap && snap.step || ""}|${els}`);
+  }
+
   // src/autofill.js
   var isTopFrame = globalThis.window === globalThis.window.parent;
   function serializeDecision(d, index) {
@@ -9504,7 +9909,18 @@ ${lists.join("\n")}` : "");
       // shape is worth more than any amount of guessing from outside the browser.
       match: match_exports,
       selfTest,
-      handleFrameMessage
+      handleFrameMessage,
+      // The apply agent's page side: what it sees, its one click (guarded), and
+      // the posting's Apply finder shared with the manual Start button.
+      agent: {
+        snapshot,
+        click,
+        guard: guard_exports,
+        findApplyTarget,
+        easyApplyOnly,
+        controlName,
+        fingerprint
+      }
     };
   }
   async function selfTest() {
