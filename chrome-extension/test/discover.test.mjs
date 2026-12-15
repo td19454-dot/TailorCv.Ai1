@@ -89,6 +89,26 @@ test('findForm picks a Greenhouse-shaped application form', async () => {
   });
 });
 
+test('findForm fills the form the agent chose, and lets go when it leaves the page', async () => {
+  // Abbott: an email box for updates scores as a form, and beat the real one.
+  const NEWSLETTER = `<form id="news"><label for="ne">Email</label><input id="ne" type="email">
+    <button type="submit">Submit</button></form>`;
+  const APP = `<div id="app"><label for="a1">First name</label><input id="a1">
+    <label for="a2">Last name</label><input id="a2"><label for="a3">Why us?</label><textarea id="a3"></textarea></div>`;
+  await withDoc(NEWSLETTER + APP, (env) => {
+    const app = env.document.getElementById('app');
+    d.useFormRoot(app);
+    const form = d.findForm();
+    eq(form.root, app);
+    ok(form.isForm && form.chosen);
+    eq(form.fields.length, 3);
+    eq(d.isApplicationPage().root, app);
+    app.remove();
+    notOk(d.findForm() && d.findForm().chosen, 'a removed choice is dropped');
+    d.useFormRoot(null);
+  });
+});
+
 test('findForm ignores a search form', async () => {
   await withDoc(SEARCH_FORM, () => eq(d.findForm(), null));
 });

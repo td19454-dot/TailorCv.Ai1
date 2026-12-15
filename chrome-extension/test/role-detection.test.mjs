@@ -101,6 +101,24 @@ test('linkedin: "About the job" is a section label, not the job title', () => {
   eq(job.role, 'Senior Backend Engineer', 'role');   // from the tab title
 });
 
+test('linkedin: the company panel\'s "Company photos" is not the job title (Abbott)', () => {
+  // The agent's step log read "Started — Company photos at Abbott": with the
+  // title element missing, the scoped scan took the company panel's heading.
+  const html = `<!doctype html><html><body>
+    <div class="job-view-layout">
+      <div class="job-details-jobs-unified-top-card__company-name"><a href="/company/abbott/">Abbott</a></div>
+      <div class="jobs-description__content">
+        <h2>About the job</h2>
+        <div id="job-details">${JD}</div>
+      </div>
+      <section class="jobs-company"><h2>About the company</h2><h2>Company photos</h2>
+        <h2>Trending employee content</h2><h2>Interested in working with us in the future?</h2></section>
+    </div>
+  </body></html>`;
+  const t = load(html, { url: 'https://www.linkedin.com/jobs/view/4123456789/', title: 'AI Engineer | Abbott | LinkedIn' });
+  eq(t.extractJob().role, 'AI Engineer', 'role');
+});
+
 test('json-ld title wins', () => {
   const html = `<!doctype html><html><body>
     <script type="application/ld+json">${JSON.stringify({

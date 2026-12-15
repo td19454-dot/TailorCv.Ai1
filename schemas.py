@@ -192,6 +192,7 @@ class AgentElement(BaseModel):
     disabled: bool = False
     forbidden: str = Field(default="", max_length=20)
     apply: bool = False
+    form: str = Field(default="", max_length=12)
 
 
 class AgentForm(BaseModel):
@@ -199,6 +200,30 @@ class AgentForm(BaseModel):
     framed: bool = False
     fieldCount: int = Field(default=0, ge=0, le=2000)
     ats: str = Field(default="generic", max_length=40)
+    certain: bool = False
+
+
+class AgentFormField(BaseModel):
+    label: str = Field(default="", max_length=120)
+    type: str = Field(default="", max_length=20)
+    required: bool = False
+
+
+class AgentFormGroup(BaseModel):
+    """One form on the page — the application, or a newsletter, search or login
+    box beside it. The model says which; its words are untrusted page text."""
+    id: str = Field(min_length=1, max_length=12)
+    region: str = Field(default="", max_length=20)
+    heading: str = Field(default="", max_length=200)
+    text: str = Field(default="", max_length=400)
+    fields: list[AgentFormField] = Field(default_factory=list, max_length=12)
+    fieldCount: int = Field(default=0, ge=0, le=2000)
+    buttons: list[str] = Field(default_factory=list, max_length=6)
+    hasFile: bool = False
+    hasEmail: bool = False
+    hasPassword: bool = False
+    framed: bool = False
+    pipeline: bool = False
 
 
 class AgentFlags(BaseModel):
@@ -227,6 +252,8 @@ class AgentStepRequest(BaseModel):
     headings: list[str] = Field(default_factory=list, max_length=12)
     text: str = Field(default="", max_length=4000)
     elements: list[AgentElement] = Field(default_factory=list, max_length=120)
+    forms: list[AgentFormGroup] = Field(default_factory=list, max_length=10)
+    filledPages: int = Field(default=0, ge=0, le=100)
     form: AgentForm = Field(default_factory=AgentForm)
     flags: AgentFlags = Field(default_factory=AgentFlags)
     history: list[AgentHistoryItem] = Field(default_factory=list, max_length=12)

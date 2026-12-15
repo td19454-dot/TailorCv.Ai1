@@ -8,7 +8,7 @@
 // Nothing here reads a field's VALUE. The server only ever learns the page's
 // visible words, the controls' labels, and where links point.
 
-import { isNodeVisible } from '../autofill/discover.js';
+import { isNodeVisible, isVisible } from '../autofill/discover.js';
 import { APPLY_TEXT, EASY_APPLY, controlName, easyApplyOnly, unwrapRedirect } from './apply.js';
 import { NEXT_TEXT, isForbiddenClick, looksFinal } from './guard.js';
 
@@ -23,7 +23,15 @@ const DIALOG = 'dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true
 const SIGN_IN = /\b(sign\s*in|log\s*in|create\s+(an\s+|your\s+)?account|sign\s*up|register)\b/i;
 const CODE_HINT = /\b(otp|one[\s-]?time|verification\s+code|security\s+code|passcode|enter\s+(the\s+)?code)\b/i;
 
+const FILLABLE = 'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="image"]):not([type="reset"]), select, textarea';
+// Where a field outside any <form> belongs: the nearest part of the page with a
+// purpose of its own.
+const LANDMARK = 'dialog, [role="dialog"], [role="search"], aside, footer, header, nav, section, article, main';
+export const MAX_FORMS = 8;
+const MAX_FORM_FIELDS = 12;
+
 let registry = new Map();
+let formRegistry = new Map();
 
 function clip(s, n) {
   const t = String(s || '').replace(/\s+/g, ' ').trim();
@@ -104,16 +112,162 @@ function hasCodeInput(doc) {
   return singles.length >= 4;
 }
 
+// ── the page's forms ───────────────────────────────────────────────────────
+//
+// A careers page often holds more than one form: site search, a newsletter or
+// job-alert signup, a login box, and the application itself. Which is which is
+// a judgement made from their words — "Stay up to date with Abbott" above an
+// email box — so each is described here and the model labels it. Code never
+// guesses the purpose from field counts; the fill is then pointed at the one
+// form the model called the application (discover.js useFormRoot).
+
+function fieldLabel(el) {
+  const d = el.ownerDocument;
+  const aria = el.getAttribute('aria-label');
+  if (aria && aria.trim()) return aria;
+  const by = el.getAttribute('aria-labelledby');
+  if (by) {
+    const t = by.split(/\s+/).map(id => d.getElementById(id)).filter(Boolean).map(n => n.textContent).join(' ');
+    if (t.trim()) return t;
+  }
+  const own = el.labels && el.labels[0];
+  if (own && own.textContent.trim()) return own.textContent;
+  const wrap = el.closest('label');
+  if (wrap && wrap.textContent.trim()) return wrap.textContent;
+  return el.getAttribute('placeholder') || el.getAttribute('name') || el.id || '';
+}
+
+function fieldType(el) {
+  const tag = el.tagName.toLowerCase();
+  if (tag !== 'input') return tag;
+  return (el.getAttribute('type') || 'text').toLowerCase();
+}
+
+const HEADING = 'h1, h2, h3, h4, h5, [role="heading"], legend';
+
+/** What the form calls itself, or the heading just above it. */
+function formHeading(container) {
+  const d = container.ownerDocument;
+  const aria = container.getAttribute && container.getAttribute('aria-label');
+  if (aria && aria.trim()) return aria;
+  const by = container.getAttribute && container.getAttribute('aria-labelledby');
+  if (by) {
+    const t = by.split(/\s+/).map(id => d.getElementById(id)).filter(Boolean).map(n => n.textContent).join(' ');
+    if (t.trim()) return t;
+  }
+  const inside = container.querySelector(HEADING);
+  if (inside && inside.textContent.trim()) return inside.textContent;
+  let node = container;
+  for (let up = 0; up < 3 && node && node !== d.body; up++) {
+    let prev = node.previousElementSibling;
+    for (let i = 0; i < 3 && prev; i++, prev = prev.previousElementSibling) {
+      const h = prev.matches(HEADING) ? prev : prev.querySelector(HEADING);
+      if (h && h.textContent.trim()) return h.textContent;
+    }
+    node = node.parentElement;
+  }
+  return '';
+}
+
+/** The words inside the form (never a typed value: inputs hold those, not text nodes). */
+function formText(container) {
+  const view = container.ownerDocument.defaultView || globalThis;
+  const walker = container.ownerDocument.createTreeWalker(container, view.NodeFilter.SHOW_TEXT);
+  let out = '';
+  let node;
+  while ((node = walker.nextNode()) && out.length < 400) {
+    const parent = node.parentElement;
+    if (!parent || parent.closest('select, option, script, style, noscript, template, svg')) continue;
+    const t = node.nodeValue.replace(/\s+/g, ' ').trim();
+    if (t && isNodeVisible(parent)) out += (out ? ' ' : '') + t;
+  }
+  return out;
+}
+
+/** The smallest element holding every field (a lone field: its parent). */
+function tightest(fields) {
+  let node = fields[0];
+  for (const f of fields.slice(1)) {
+    while (node && !node.contains(f)) node = node.parentElement;
+  }
+  if (node && fields.length === 1 && node === fields[0]) node = node.parentElement;
+  return node || fields[0].ownerDocument.body;
+}
+
+function regionRank(r) {
+  return r === 'dialog' ? 0 : r === 'main' ? 1 : r === '' ? 2 : 3;
+}
+
 /**
- * Describe the page. Resets the id registry.
- *
- * Returns { url, title, headings, text, elements, flags }. The caller (content.js)
- * adds `form` and `step`, which it already knows better than this module does.
+ * The forms on the page, each with an id (f1, f2…) for the model to name.
+ * `rows` are the snapshot's clickable controls, still holding their elements:
+ * each learns which form it belongs to.
  */
-export function snapshot(doc) {
+function describeForms(d, rows, pipelineRoot) {
+  const groups = new Map();
+  for (const el of d.querySelectorAll(FILLABLE)) {
+    if (el.closest(OWN_UI) || !isVisible(el)) continue;
+    const container = el.closest('form')
+      || (pipelineRoot && pipelineRoot.contains && pipelineRoot.contains(el) ? pipelineRoot : null)
+      || el.closest(LANDMARK)
+      || d.body;
+    if (!groups.has(container)) groups.set(container, []);
+    groups.get(container).push(el);
+  }
+  const isPipeline = c => !!pipelineRoot && (c === pipelineRoot || c.contains(pipelineRoot) || pipelineRoot.contains(c));
+  const list = [...groups.entries()].map(([found, fields]) => {
+    // Fields in no form and no landmark: describe (and fill) the part of the
+    // page that holds them, not <body> with the whole page's words.
+    const container = found === d.body ? tightest(fields) : found;
+    return { container, fields, region: region(container), pipeline: isPipeline(container) };
+  });
+  list.sort((a, b) => (b.pipeline - a.pipeline) || (regionRank(a.region) - regionRank(b.region))
+    || (b.fields.length - a.fields.length));
+
+  return list.slice(0, MAX_FORMS).map((g, i) => {
+    const id = `f${i + 1}`;
+    formRegistry.set(id, g.container);
+    const has = sel => { try { return !!g.container.querySelector(sel); } catch (_) { return false; } };
+    const buttons = [];
+    for (const r of rows) {
+      if (g.container.contains(r.el)) {
+        r.form = r.form || id;
+        if (buttons.length < 6) buttons.push(r);
+      }
+    }
+    return {
+      id,
+      region: g.region,
+      heading: clip(formHeading(g.container), 120),
+      text: clip(formText(g.container), 300),
+      fields: g.fields.slice(0, MAX_FORM_FIELDS).map(el => ({
+        label: clip(fieldLabel(el), 60),
+        type: fieldType(el),
+        required: !!(el.required || el.getAttribute('aria-required') === 'true'),
+      })),
+      fieldCount: g.fields.length,
+      buttons,
+      hasFile: has('input[type="file"]'),
+      hasEmail: g.fields.some(el => /email/i.test(`${el.type} ${el.name} ${el.getAttribute('autocomplete') || ''}`)),
+      hasPassword: has('input[type="password"]'),
+      pipeline: g.pipeline,
+    };
+  });
+}
+
+/**
+ * Describe the page. Resets the id registries.
+ *
+ * Returns { url, title, headings, text, elements, forms, flags }. The caller
+ * (content.js) adds `form` and `step`, which it already knows better than this
+ * module does. `opts.pipelineRoot`: the container autofill's own detection
+ * would fill, so the model knows which form that is.
+ */
+export function snapshot(doc, opts) {
   const d = doc || globalThis.document;
   const loc = (d.defaultView && d.defaultView.location) || globalThis.location;
   registry = new Map();
+  formRegistry = new Map();
 
   const rows = [];
   const seen = new Set();
@@ -143,10 +297,12 @@ export function snapshot(doc) {
   }
   // Stable: equal scores keep document order.
   rows.sort((a, b) => score(b) - score(a));
-  const elements = rows.slice(0, MAX_ELEMENTS).map((e, i) => {
-    const id = `e${i + 1}`;
-    registry.set(id, e.el);
-    const { el, ...plain } = e;   // eslint-disable-line no-unused-vars
+  const kept = rows.slice(0, MAX_ELEMENTS);
+  kept.forEach((e, i) => { e.id = `e${i + 1}`; e.form = ''; registry.set(e.id, e.el); });
+  const forms = describeForms(d, kept, opts && opts.pipelineRoot);
+  for (const f of forms) f.buttons = f.buttons.map(r => r.id);
+  const elements = kept.map(e => {
+    const { el, id, ...plain } = e;   // eslint-disable-line no-unused-vars
     return Object.assign({ id }, plain);
   });
 
@@ -174,8 +330,15 @@ export function snapshot(doc) {
     headings,
     text: visibleText(d),
     elements,
+    forms,
     flags,
   };
+}
+
+/** The container behind a form id from the last snapshot, or null. */
+export function formRoot(id) {
+  const el = formRegistry.get(String(id));
+  return el && el.isConnected ? el : null;
 }
 
 /** The live element behind an id from the last snapshot, or null. */

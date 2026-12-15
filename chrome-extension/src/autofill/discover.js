@@ -526,6 +526,9 @@ export function findForm(doc) {
   const d = doc || globalThis.document;
   if (!d || !probe()) return null;
 
+  const chosen = chosenForm(d);
+  if (chosen) return chosen;
+
   const resumeStep = workdayResumeStep(d);
   if (resumeStep) return resumeStep;
 
@@ -575,6 +578,36 @@ export function findForm(doc) {
     url,
     isForm: best.score >= MIN_CONFIDENT_SCORE || APPLY_URL_RE.test(url),
   };
+}
+
+// The form the apply agent chose to fill (src/agent/). A page can hold several
+// forms — a newsletter box, a job-alert signup, the application — and which one
+// is the application is a judgement the agent's model makes from their words,
+// not something scoring by field count can settle (Abbott's careers page: its
+// "get updates" email box scored as the form and was filled with the person's
+// email). Held only while that container is on the page and the URL is
+// unchanged; the agent clears it when its run stops.
+let chosenRoot = null;
+
+function docUrl(d) {
+  return (d && d.defaultView && d.defaultView.location && d.defaultView.location.href) || '';
+}
+
+/** Fill `el` as the application form on this page, or clear the choice (null). */
+export function useFormRoot(el) {
+  chosenRoot = el && el.ownerDocument ? { el, url: docUrl(el.ownerDocument) } : null;
+}
+
+function chosenForm(d) {
+  if (!chosenRoot) return null;
+  const { el, url } = chosenRoot;
+  if (!el.isConnected || el.ownerDocument !== d || docUrl(d) !== url) {
+    chosenRoot = null;
+    return null;
+  }
+  const { elements, opaqueHosts } = probe().fillableIn(el);
+  return { root: el, score: MIN_CONFIDENT_SCORE, fields: elements.filter(isVisible), opaqueHosts,
+           ats: detectAts(url), url, isForm: true, chosen: true };
 }
 
 /**

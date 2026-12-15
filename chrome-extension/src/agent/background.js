@@ -208,11 +208,11 @@ async function execute(run, snap, move) {
     run.filled[move.key] = (run.filled[move.key] || 0) + 1;
     run.status = 'filling';
     run.pending = { kind: 'fill', key: move.key, at: now };
-    P.record(run, 'fill', 'Filling the form on this page', '', now);
+    P.record(run, 'fill', move.label ? `Filling “${move.label}”` : 'Filling the application form', move.reason || '', now);
     await save(run);
     await render(run);
     let res = null;
-    try { res = await toTab(run.tabId, { type: 'AGENT_FILL' }); } catch (_) { res = null; }
+    try { res = await toTab(run.tabId, { type: 'AGENT_FILL', formId: move.formId || '' }); } catch (_) { res = null; }
     if (!res || !res.started) {
       run.status = 'running';
       await pauseRun(run, (res && res.error) || 'Couldn’t start filling this page. Fill it by hand, then press Continue.');
@@ -227,7 +227,11 @@ async function execute(run, snap, move) {
     let res = null;
     try { res = await toTab(run.tabId, { type: 'AGENT_CLICK', id: move.id }); } catch (_) { res = null; }
     if (!res || !res.ok) {
-      if (res && (res.refused === 'submit' || res.refused === 'form_submit')) { await finishRun(run); return; }
+      if (res && (res.refused === 'submit' || res.refused === 'form_submit')) {
+        const end = P.reachedEnd(run);
+        if (end.type === 'done') await finishRun(run); else await pauseRun(run, end.message);
+        return;
+      }
       if (res && res.error === 'stale' && !run.staleRetry) {
         // The page redrew between the snapshot and the click: read it again, once.
         run.staleRetry = true;
@@ -261,7 +265,17 @@ function elementForServer(e) {
   return {
     id: e.id, tag: e.tag, text: e.text, aria: e.aria || '', hrefHost: e.hrefHost || '',
     external: !!e.external, region: e.region || '', inForm: !!e.inForm, inModal: !!e.inModal,
-    disabled: !!e.disabled, forbidden: e.forbidden || '', apply: !!e.apply,
+    disabled: !!e.disabled, forbidden: e.forbidden || '', apply: !!e.apply, form: e.form || '',
+  };
+}
+
+function formForServer(f) {
+  return {
+    id: f.id, region: f.region || '', heading: f.heading || '', text: f.text || '',
+    fields: (f.fields || []).slice(0, 12).map(x => ({ label: x.label || '', type: x.type || '', required: !!x.required })),
+    fieldCount: f.fieldCount || 0, buttons: (f.buttons || []).slice(0, 6),
+    hasFile: !!f.hasFile, hasEmail: !!f.hasEmail, hasPassword: !!f.hasPassword,
+    framed: !!f.framed, pipeline: !!f.pipeline,
   };
 }
 
@@ -276,6 +290,8 @@ async function askModel(run, snap) {
     headings: (snap.headings || []).slice(0, 12),
     text: String(snap.text || '').slice(0, 4000),
     elements: (snap.elements || []).slice(0, 120).map(elementForServer),
+    forms: (snap.forms || []).slice(0, 10).map(formForServer),
+    filledPages: run.filledPages || 0,
     form: snap.form || { present: false },
     flags: snap.flags || {},
     history: P.historyFor(run),
@@ -384,6 +400,7 @@ async function handleMessage(msg, sender) {
       run.pending = null;
       run.pauseSource = '';
       const n = Number(msg.filled) || 0;
+      if (!msg.noForm) run.filledPages = (run.filledPages || 0) + 1;
       P.record(run, 'filled', `Filled this page${n ? ` (${n} field${n === 1 ? '' : 's'})` : ''}`, '', now);
       await save(run);
       schedule(tabId, SETTLE_MS);
