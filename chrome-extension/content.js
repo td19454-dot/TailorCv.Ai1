@@ -2899,10 +2899,31 @@
     await autoLoop(true);
   }
 
-  async function continueAutoApply() {
+  async function continueAutoApply(opts) {
     if (!AF || applyBusy || !auto) return;
+    stopCodeWatch();
     auto.active = true;
     auto.stop = false;
+    let forceMoved = !!(opts && opts.moved);
+    // Pressed while the code page is still up (Verify takes a few seconds):
+    // wait for the page after it, rather than seeing the code boxes and
+    // pausing again on the spot.
+    if (codeStep()) {
+      currentView = 'running';
+      applyBusy = true;
+      AF.ui.renderRunning(body, 'Waiting for the page after Verify…', autoRunningInfo());
+      const until = Date.now() + AFTER_VERIFY_WAIT_MS;
+      while (Date.now() < until && !auto.stop && !(await movedPastCode())) {
+        await new Promise(r => setTimeout(r, CODE_POLL_MS));
+      }
+      applyBusy = false;
+      if (auto.stop) return finishAuto('stopped', 'Stopped. Carry on by hand, or start auto-apply again.');
+      if (codeStep()) return pauseAuto(CODE_STEP_MSG, [], { code: true });
+      forceMoved = true;
+    }
+    // Pressed mid-load: let the new page draw before judging it.
+    await waitForStepForm();
+    if (agentDriven) agentSync({ kind: 'resumed' });
     // What the person answered on the page during the pause is remembered, so
     // the same question fills itself next time instead of pausing again.
     // Never blocks the resume: a failed save is only logged.
@@ -2916,13 +2937,14 @@
       console.warn('[TailorCV] auto-apply: could not save answers —', err && err.message);
     }
     // Moved on by hand while paused: this is a new page — fill it first.
-    const moved = stepMarker() !== auto.pausedStep;
+    const moved = forceMoved || stepMarker() !== auto.pausedStep;
     if (moved) auto.stepFills = 0;
     await autoLoop(moved);
   }
 
   function stopAutoApply() {
     if (!auto) return;
+    stopCodeWatch();
     auto.stop = true;
     if (auto.paused) finishAuto('stopped', 'Stopped. Carry on by hand, or start auto-apply again.');
   }
@@ -2932,6 +2954,10 @@
     try {
       for (;;) {
         if (auto.stop) return finishAuto('stopped', 'Stopped. Carry on by hand, or start auto-apply again.');
+        // A one-time code only the person has (Oracle's "Confirm Your
+        // Identity" after the email step): nothing here can fill it, and its
+        // button is Verify, not Next — so say so now, not after looking for Next.
+        if (codeStep()) return pauseAuto(CODE_STEP_MSG, [], { code: true });
         // Also when the page holds fields the last fill never saw: Workday moves
         // the progress bar first and draws the page a moment later, so a fill
         // can land on a page still empty (NVIDIA: "0 filled", then the gender
@@ -2950,6 +2976,10 @@
           }
           auto.result = result;
           auto.stepFills++;
+          if (auto.retryPending) {
+            auto.retryPending = false;
+            auto.retryChanged = filledCount(result) > 0;
+          }
           if (result.error) return pauseAuto(humanFillError(result.error), []);
           if (unfilledFieldsShown() && auto.stepFills < 2) {
             await waitForStepForm();
@@ -2992,6 +3022,11 @@
         if (!next) return pauseAuto(`Couldn't find ${nextName()} on this page.`, []);
         // The page drew its fields while we waited for the button: fill them first.
         if (unfilledFieldsShown() && auto.stepFills < 2) { fillFirst = true; continue; }
+        // Refused once without a word, and filling the page again changed
+        // nothing: a second press would only wait out the same 20 seconds
+        // (JPMC's email step). A refusal that said something is pressed again
+        // as before — a pick committed late goes through then (Visa).
+        if (auto.retriedStep === stepKey() && auto.retrySilent && auto.retryChanged === false) return refusedPause(null);
         currentView = 'running';
         applyBusy = true;          // the watcher must not repaint mid-move
         AF.ui.renderRunning(body, 'Saving and moving to the next page…', autoRunningInfo());
@@ -3009,27 +3044,20 @@
           if (auto.retriedStep !== before) {
             auto.retriedStep = before;
             auto.retryErrors = moved.errors || [];
+            auto.retrySilent = !auto.retryErrors.length && !invalidFields().length;
+            auto.retryPending = true;
+            auto.retryChanged = null;
             auto.stepFills = 0;
             auto.forcedStep = null;
             await waitForStepForm();
             fillFirst = true;
             continue;
           }
-          // The same banner again is no NEW error to the second press: the
-          // first one's, still on the page, is what Workday is saying.
-          const shown = pageErrors();
-          const errors = moved.errors || (auto.retryErrors || []).filter(t => shown.includes(t));
-          if (errors.length) {
-            return pauseAuto(`${atsName()} did not accept this page:`, errors.map(t => ({ label: t, reason: 'fix on the page' })));
-          }
-          const invalid = invalidFields();
-          return invalid.length
-            ? pauseAuto(`${atsName()} did not move on — these fields need attention:`,
-                        invalid.map(t => ({ label: t, reason: `${atsName()} marked this` })))
-            : pauseAuto(`The page didn't move on after ${nextName()} — check it, then continue.`, []);
+          return refusedPause(moved.errors);
         }
         auto.pages++;
         auto.retriedStep = null;
+        auto.retryChanged = null;
         auto.stepFills = 0;
         fillFirst = true;
         await waitForStepForm();
@@ -3043,18 +3071,103 @@
     }
   }
 
-  function pauseAuto(message, blockers) {
+  const CODE_STEP_MSG = 'Enter the verification code you were sent and press Verify on the page — auto-apply carries on by itself once the next page loads.';
+  // After a code pause: how often, and how long, to look for the page after
+  // Verify; and how long Continue, pressed while the code page is still up,
+  // waits for it.
+  const CODE_POLL_MS = 1000;
+  const CODE_WATCH_MS = 10 * 60 * 1000;
+  const AFTER_VERIFY_WAIT_MS = 30000;
+  let codeWatch = null;
+
+  function codeStep() {
+    try { return !!(AF.agent && AF.agent.hasCodeInput(document)); } catch (e) { return false; }
+  }
+
+  /** The code page is gone and the next one has drawn: its Next, its fields, or Review. */
+  async function movedPastCode() {
+    if (codeStep()) return false;
+    refreshApplyMode();
+    return !!(nextButton() || isFinalStep() || (applyForm && fieldKeysOf(applyForm).length));
+  }
+
+  function stopCodeWatch() {
+    if (codeWatch) clearInterval(codeWatch);
+    codeWatch = null;
+  }
+
+  /**
+   * Paused for a code: the person types it and presses Verify on the page.
+   * The run carries on by itself once the page after it has drawn — JPMC's
+   * "Confirm Your Identity" led to Personal Info, and a Continue pressed while
+   * Verify was still loading saw the code boxes, paused again, and stayed.
+   */
+  function watchForVerify() {
+    stopCodeWatch();
+    const until = Date.now() + CODE_WATCH_MS;
+    let checking = false;
+    codeWatch = setInterval(async () => {
+      if (!auto || !auto.paused || auto.stop || Date.now() > until) { stopCodeWatch(); return; }
+      if (checking || applyBusy) return;
+      checking = true;
+      try {
+        if (await movedPastCode()) {
+          stopCodeWatch();
+          continueAutoApply({ moved: true });
+        }
+      } finally {
+        checking = false;
+      }
+    }, CODE_POLL_MS);
+  }
+
+  /**
+   * Tell the agent's worker how auto-apply stands, and take its record back:
+   * the panel's agent view must say "paused" when the loop is paused, not the
+   * "filling" it last heard.
+   */
+  function agentSync(evt) {
+    return agentEmit(evt).then((res) => {
+      if (res && res.data) agentView = res.data;
+      return res;
+    }).catch(() => null);
+  }
+
+  function filledCount(result) {
+    const counts = (result && result.counts) || {};
+    return (counts.fill || 0) + (counts.document || 0);
+  }
+
+  /** Next was refused, twice or after a refill that changed nothing: say why. */
+  function refusedPause(errorsNow) {
+    // The same banner again is no NEW error to the second press: the first
+    // one's, still on the page, is what Workday is saying.
+    const shown = pageErrors();
+    const errors = errorsNow || (auto.retryErrors || []).filter(t => shown.includes(t));
+    if (errors.length) {
+      return pauseAuto(`${atsName()} did not accept this page:`, errors.map(t => ({ label: t, reason: 'fix on the page' })));
+    }
+    const invalid = invalidFields();
+    return invalid.length
+      ? pauseAuto(`${atsName()} did not move on — these fields need attention:`,
+                  invalid.map(t => ({ label: t, reason: `${atsName()} marked this` })))
+      : pauseAuto(`The page didn't move on after ${nextName()} — check it, then continue.`, []);
+  }
+
+  function pauseAuto(message, blockers, opts) {
     auto.paused = true;
     auto.pausedStep = stepMarker();
-    if (agentDriven) agentEmit({ kind: 'paused', message, blockers: (blockers || []).map(b => b.label) });
+    if (opts && opts.code) watchForVerify();
+    if (agentDriven) agentSync({ kind: 'paused', message, blockers: (blockers || []).map(b => b.label) });
     track('auto_apply_paused', { host: location.hostname, page: auto.pages, blockers: (blockers || []).length });
     renderApplyResults(auto.result || { decisions: [], counts: {} }, autoBanner('paused', message, blockers));
   }
 
   function finishAuto(state, message) {
+    stopCodeWatch();
     auto.active = false;
     auto.paused = false;
-    if (agentDriven) agentEmit({ kind: state === 'done' ? 'final' : 'stopped' });
+    if (agentDriven) agentSync({ kind: state === 'done' ? 'final' : 'stopped' });
     track(state === 'done' ? 'auto_apply_done' : 'auto_apply_stopped', { host: location.hostname, page: auto.pages });
     const result = auto.result || { decisions: [], counts: {} };
     renderApplyResults(result, autoBanner(state, message, []));
@@ -3127,10 +3240,24 @@
     return !!(active && /\breview\b/i.test(active.textContent || ''));
   }
 
+  /**
+   * Oracle's steps before the application: /apply/email ("Enter your email
+   * address" and the terms), with no page list and no /apply/section/N. Its
+   * Next sends that small email form to Oracle — no application exists yet —
+   * and the press below that cancels any submit left it doing nothing: JPMC's
+   * email step sat 50 s and paused, then moved on at once to "Confirm Your
+   * Identity" when pressed by hand.
+   */
+  function oraclePreApplication() {
+    return isOracleFlow() && !oraclePages()
+      && /\/apply\/(?!section\/)[^/]+/.test(location.pathname);
+  }
+
   function pressButton(el) {
     // Oracle's buttons sit inside the application <form>: a press that can't
-    // also submit it.
-    if (isOracleFlow()) { AF.press(el); return; }
+    // also submit it. Not before the application exists (see above): there a
+    // press is the person's click.
+    if (isOracleFlow() && !oraclePreApplication()) { AF.press(el); return; }
     for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
       try { el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window })); } catch (e) {}
     }
@@ -3484,7 +3611,7 @@
         if (!applyForm) await checkFrameForm();
         return { snapshot: agentSnapshot() };
       case 'AGENT_CLICK':
-        return AF.agent.click(msg.id, { oracle: isOracleFlow() });
+        return AF.agent.click(msg.id, { oracle: isOracleFlow() && !oraclePreApplication() });
       case 'AGENT_FILL':
         if (agentFilling || applyBusy) return { started: false, error: 'A fill is already running on this page.' };
         agentStopRequested = false;

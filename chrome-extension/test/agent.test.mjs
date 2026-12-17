@@ -197,6 +197,22 @@ test('snapshot: password, code boxes and Easy Apply only are flagged', () => {
   ok(snap.flags.easyApplyOnly);
 });
 
+test('snapshot: Oracle\'s code page is a code input by its words; an email step is not', () => {
+  // Six round boxes with no name, maxlength or autocomplete of their own.
+  let snap = snapshot(page(`<h1>Confirm Your Identity</h1>
+    <p>The verification code was sent to this email address. Type the code into the field.</p>
+    ${'<input type="text" class="pin">'.repeat(6)}<button>Verify</button>`,
+  'https://jpmc.fa.oraclecloud.com/hcmUI/CandidateExperience/en/sites/CX_1001/job/1/apply/email'));
+  ok(snap.flags.codeInput);
+  snap = snapshot(page(`<h1>Enter your email address.</h1><p>To get started, enter your email address.</p>
+    <input type="email"><input type="checkbox"><button>Next</button>`, 'https://jpmc.fa.oraclecloud.com/x/apply/email'));
+  notOk(snap.flags.codeInput);
+  // A long application that happens to mention a code is not a code page.
+  snap = snapshot(page(`<p>Enter the code from your referral letter if you have one.</p>
+    ${'<input type="text">'.repeat(12)}<button>Next</button>`, 'https://acme.com/apply'));
+  notOk(snap.flags.codeInput);
+});
+
 test('snapshot: external links report their host, through the redirector', () => {
   const snap = snapshot(page('<a href="/safety/go?url=https%3A%2F%2Facme.com%2Fapply">Apply on company website</a>'));
   eq(snap.elements[0].hrefHost, 'acme.com');
@@ -441,6 +457,20 @@ test('policy: fill_form fills only a listed form the model called the applicatio
   eq(move.formId, 'f1');
   run.filled[move.key] = P.MAX_FILLS_PER_STEP;
   eq(P.fromModel(run, snap, { action: 'fill_form', form: 'f1', forms: labels }).type, 'pause');
+});
+
+test('policy: a page still drawing is not readable; a drawn one is (JPMorgan)', () => {
+  const WORDS = 'Commercial & Investment Bank - Applied AI & Machine Learning - Associate. '.repeat(4);
+  // What the agent read: the browser said "loaded", the page had drawn nothing.
+  notOk(P.readable(snapOf({ text: '' })));
+  notOk(P.readable(snapOf({ text: 'JPMorganChase', elements: [{ id: 'e1', text: 'Share', region: 'main' }] })));
+  notOk(P.readable(snapOf({ text: WORDS, elements: [{ id: 'e1', text: 'Careers', region: 'nav' }] })), 'only site furniture');
+  notOk(P.readable(null));
+  // Drawn: an Apply, a form, or real words with a control outside the header.
+  ok(P.readable(snapOf({ elements: [{ id: 'e1', text: 'APPLY NOW', apply: true }] })));
+  ok(P.readable(snapOf({ forms: [APP_FORM] })));
+  ok(P.readable(snapOf({ text: WORDS, elements: [{ id: 'e1', text: 'Back', region: 'main' }] })));
+  ok(P.readable(snapOf({ flags: { password: true } })), 'a sign-in page is judged, not waited on');
 });
 
 test('policy: a low-confidence answer asks the person instead', () => {

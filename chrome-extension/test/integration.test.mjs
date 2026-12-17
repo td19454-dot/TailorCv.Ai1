@@ -164,7 +164,7 @@ function handleMessage(msg, options) {
           answers[String(field.i)] = { value: options.composeAnswer, source: 'ai_written', confidence: 0.55 };
           continue;
         }
-        const value = (options.serverAnswers || {})[field.label];
+        const value = options.answerFor ? options.answerFor(field) : (options.serverAnswers || {})[field.label];
         if (value === undefined) continue;
         answers[String(field.i)] = {
           value, source: 'ai',
@@ -5575,6 +5575,126 @@ test('Workday experience: a block holding a company not in the profile is left a
     eq(log.adds, 2, 'both jobs get their own block');
     eq(wdVal(wdBlock(env.document, 2), 'companyName'), 'Zorba AI');
     eq(wdVal(wdBlock(env.document, 3), 'companyName'), 'Prospus');
+  });
+});
+
+// ── Phenom's Education rows on a real <select> (Abbott, Dec 2026) ──
+
+// Abbott's Degree list, as the live page has it: a plain <select>, worded by
+// level with years attached. The entry's "Bachelor of Technology" was written
+// as-is, matched nothing, and was typed into the select — auto-apply paused on
+// an empty "Degree*" the form had flagged red.
+const ABBOTT_DEGREES = `<option value="">Please Select</option><option value="4"> Associate's Degree (±13 years) </option><option value="6"> Bachelor's Degree (±16 years) </option><option value="8"> Doctorate Degree (over 19 years) </option><option value="2"> High School Diploma / GED </option><option value="10"> Higher Degree </option><option value="7"> Master's Degree (±18 years) </option><option value="12"> Non-Degree Program (±14 years) </option><option value="Other"> Other </option><option value="11"> Technical Diploma (±12 years) </option>`;
+const ABBOTT_FIELDS = `<option value="">Please Select</option><option value="101">Accounting</option><option value="102">Chemical Engineering</option><option value="103">Computer Science</option><option value="104">Mechanical Engineering</option>`;
+const abbottSchool = n => `<fieldset id="educationData[${n}]"><div class="row no-gutter form-fields">
+  <div class="col-md-12"><div class="form-group field field-string"><label class="control-label" for="educationData[${n}].school" id="educationData[${n}].school-label">School or University<span class="required">*</span></label><input id="educationData[${n}].school" class="form-control" required></div></div>
+  <div class="col-md-6"><div class="form-group field field-string"><label class="control-label" for="educationData[${n}].degree" id="educationData[${n}].degree-label" aria-label="Degree">Degree<span aria-hidden="true" class="required">*</span></label><select id="educationData[${n}].degree" class="form-control" required aria-labelledby="educationData[${n}].degree-label">${ABBOTT_DEGREES}</select></div></div>
+  <div class="col-md-6"><div class="form-group field field-string"><label class="control-label" for="educationData[${n}].fieldOfStudy" id="educationData[${n}].fieldOfStudy-label">Field of Study</label><select id="educationData[${n}].fieldOfStudy" class="form-control" aria-labelledby="educationData[${n}].fieldOfStudy-label">${ABBOTT_FIELDS}</select></div></div>
+ </div></fieldset>`;
+const ABBOTT_FORM = (schools = 1) => `<form class="rjsf" id="apply"><h2>My Experience</h2>
+ <div class="form-group"><label for="fn">First Name*</label><input id="fn" required></div>
+ <div class="form-group"><label for="ln">Last Name*</label><input id="ln" required></div>
+ <div class="form-group"><label for="em">Email*</label><input id="em" type="email" required></div>
+ <div class="form-group"><label for="ph">Phone*</label><input id="ph" type="tel" required></div>
+ <div class="form-group"><label for="ci">City*</label><input id="ci" required></div>
+ <fieldset id="educationData"><legend>Education</legend>${[...Array(schools).keys()].map(abbottSchool).join('')}</fieldset>
+ <button type="button">Next</button></form>`;
+const abbottCtx = (...schools) => Object.assign({}, CTX, {
+  answerBank: Object.assign({}, BANK, { degree: schools[0].degree }),
+  facts: { educationEntries: schools.map(s => Object.assign({ school: 'Jadavpur University', from: '2020', to: '2024' }, s)) },
+});
+const abbottDegree = (env, n = 0) => env.document.getElementById(`educationData[${n}].degree`);
+
+for (const [degree, want] of [['B.Tech', '6'], ['Bachelor of Technology', '6'], ['MBA', '7']]) {
+  test(`Phenom: an entry's "${degree}" takes its option on a real Degree <select>`, async () => {
+    await withForm(ABBOTT_FORM(), {}, async (env) => {
+      const result = await run_.runAutofill(abbottCtx({ degree, field: 'Chemical Engineering' }), null);
+      eq(abbottDegree(env).value, want);
+      eq(byLabel(result.decisions, 'Degree').outcome, 'ok');
+      eq(env.document.getElementById('educationData[0].fieldOfStudy').value, '102', 'Field of Study from its own list');
+      eq(run_.pageBlockers(result.decisions).length, 0);
+    });
+  });
+}
+
+test('Phenom: a second school\'s Higher Secondary is High School, never "Higher Degree"', async () => {
+  await withForm(ABBOTT_FORM(2), {}, async (env) => {
+    await run_.runAutofill(abbottCtx({ degree: 'B.Tech', field: 'Chemical Engineering' },
+                                     { degree: 'Higher Secondary (12th)', school: 'Kendriya Vidyalaya' }), null);
+    eq(abbottDegree(env, 0).value, '6');
+    eq(abbottDegree(env, 1).value, '2', 'High School Diploma / GED');
+  });
+});
+
+test('Phenom: the right degree the form already holds is left as it is', async () => {
+  await withForm(ABBOTT_FORM(), {}, async (env) => {
+    abbottDegree(env).value = '6';
+    const result = await run_.runAutofill(abbottCtx({ degree: 'B.Tech', field: 'Chemical Engineering' }), null);
+    eq(abbottDegree(env).value, '6');
+    eq(byLabel(result.decisions, 'Degree').action, p.SKIP);
+  });
+});
+
+test('Phenom: a degree the list does not offer goes to the model with the options and its entry', async () => {
+  const fields = [];
+  await withForm(ABBOTT_FORM(), {
+    answerFor: (f) => { fields.push(f); return /^Degree/.test(f.label) ? 'Technical Diploma (±12 years)' : undefined; },
+  }, async (env) => {
+    const result = await run_.runAutofill(abbottCtx({ degree: 'Diploma in Mechanical Engineering', field: 'Mechanical Engineering' }), null);
+    const asked = fields.find(f => /^Degree/.test(f.label));
+    ok(asked, 'the Degree was sent to the model');
+    ok(/Jadavpur University · Diploma in Mechanical Engineering/.test(asked.label), `told which entry: ${asked.label}`);
+    ok(asked.options.includes('Technical Diploma (±12 years)') && asked.options.length === 9, 'with the list\'s own options');
+    eq(abbottDegree(env).value, '11');
+    eq(byLabel(result.decisions, 'Degree').source, 'ai');
+  });
+});
+
+test('Phenom: with no model answer on the page, auto-apply\'s forced pass chooses the degree', async () => {
+  await withForm(ABBOTT_FORM(), {
+    forceAnswer: f => (/^Degree/.test(f.label) ? 'Technical Diploma (±12 years)' : null),
+  }, async (env) => {
+    const ctx = abbottCtx({ degree: 'Diploma in Mechanical Engineering', field: 'Mechanical Engineering' });
+    const result = await run_.runAutofill(ctx, null);
+    eq(abbottDegree(env).value, '', 'nothing written for a degree the list does not offer');
+    deepEq(run_.pageBlockers(result.decisions).map(b => b.reason), ['needs an answer']);
+    const forced = await run_.forceAnswers(ctx, result.decisions);
+    eq(forced.forced, 1);
+    eq(abbottDegree(env).value, '11');
+    eq(run_.pageBlockers(result.decisions).length, 0);
+  });
+});
+
+test('a real <select> is never typed into when no option matches; a fake one still is', async () => {
+  await withForm(ABBOTT_FORM(), {}, async (env) => {
+    const el = abbottDegree(env);
+    const [row] = d.describeFields(d.findForm()).filter(r => r.el === el);
+    const res = await write_.applyDecision({ row, value: 'Kindergarten Certificate', candidates: [], label: row.label });
+    notOk(res.ok);
+    eq(el.value, '', 'left empty');
+    eq(row.searchTrace, undefined, 'no search was typed');
+  });
+  const FAKE = `<form id="apply"><h2>Apply</h2><label for="fn">First Name*</label><input id="fn" required>
+    <label for="em">Email*</label><input id="em" type="email" required>
+    <label for="dg">Degree*</label><select id="dg" required><option value="">Please Select</option></select></form>`;
+  await withForm(FAKE, {}, async (env) => {
+    const el = env.document.getElementById('dg');
+    // Discovery passes over an option-less select; a widget built on one is
+    // described as one, so the row is made as it would be.
+    const row = { key: 'dg', el, kind: 'select', label: 'Degree*', required: true, options: [], members: [], hints: {} };
+    await write_.applyDecision({ row, value: 'Bachelors', candidates: [], label: row.label });
+    ok(Array.isArray(row.searchTrace), 'a select with no real options is searched like a custom box');
+  });
+});
+
+test('pause reasons: an empty box the form flags needs an answer; a filled one it flags was rejected', async () => {
+  await withForm(ABBOTT_FORM(), {}, async (env) => {
+    const result = await run_.runAutofill(abbottCtx({ degree: 'Diploma in Mechanical Engineering' }), null);
+    const el = abbottDegree(env);
+    el.setAttribute('aria-invalid', 'true');
+    deepEq(run_.pageBlockers(result.decisions).map(b => b.reason), ['needs an answer']);
+    el.value = '6';
+    deepEq(run_.pageBlockers(result.decisions).map(b => b.reason), ['the form rejected this']);
   });
 });
 

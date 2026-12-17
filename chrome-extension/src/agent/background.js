@@ -25,6 +25,16 @@ const TAB_WAIT_MS = 6000;       // ... when it should have opened a tab
 const ADOPT_WINDOW_MS = 15000;  // a new tab this soon after our click is ours
 const PING_TRIES = 24;
 const PING_MS = 500;
+// Pages that draw after "loaded": read again until there is something to judge
+// and two reads agree, for up to LOAD_WAIT_MS. Then pause, and look again every
+// LOADING_RECHECK_MS for LOADING_WATCH_MS, carrying on by itself if it draws.
+// Tests shorten these through self.__TCV_AGENT_TIMING.
+const TIMING = Object.assign({
+  READ_MS: 700,
+  LOAD_WAIT_MS: 15000,
+  LOADING_RECHECK_MS: 3000,
+  LOADING_WATCH_MS: 2 * 60 * 1000,
+}, (typeof self !== 'undefined' && self.__TCV_AGENT_TIMING) || {});
 
 const key = tabId => `tcv_agent:${tabId}`;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -90,6 +100,8 @@ async function pauseRun(run, message, extra) {
   run.message = message;
   run.pending = null;
   run.pauseSource = (extra && extra.source) || '';
+  run.pauseKind = (extra && extra.kind) || '';
+  run.pausedAt = Date.now();
   run.blockers = (extra && extra.blockers) || [];
   P.record(run, 'pause', message, '', Date.now());
   await save(run);
@@ -137,6 +149,49 @@ async function openInNewTab(run, url) {
   await adopt(run, from, tab.id, url);
 }
 
+// ── waiting for a page to draw ─────────────────────────────────────────────
+
+/**
+ * The page once it has drawn: something to judge (P.readable), and the same on
+ * two reads in a row. Returns the snapshot, null if it never drew within
+ * LOAD_WAIT_MS, or 'gone' if the run stopped or moved meanwhile.
+ */
+async function settled(tabId, first) {
+  let snap = first;
+  let prevFp = null;
+  const deadline = Date.now() + TIMING.LOAD_WAIT_MS;
+  for (;;) {
+    const fp = P.fingerprint(snap);
+    if (P.readable(snap) && fp === prevFp) return snap;
+    if (Date.now() >= deadline) return P.readable(snap) ? snap : null;
+    prevFp = fp;
+    await sleep(TIMING.READ_MS);
+    const fresh = await load(tabId);
+    if (!fresh || fresh.status !== 'running') return 'gone';
+    snap = (await snapshotOf(tabId)) || snap;
+  }
+}
+
+/**
+ * A run paused because its page was still blank: has the page drawn now? If
+ * so the run is running again; if not, another look is scheduled while the
+ * watch lasts. Returns whether to go on with the step.
+ */
+async function resumeIfDrawn(run) {
+  const snap = await snapshotOf(run.tabId);
+  if (snap && P.readable(snap)) {
+    run.status = 'running';
+    run.pauseKind = '';
+    run.message = '';
+    P.record(run, 'note', 'The page finished loading', '', Date.now());
+    await save(run);
+    await render(run);
+    return true;
+  }
+  if (Date.now() - (run.pausedAt || 0) < TIMING.LOADING_WATCH_MS) schedule(run.tabId, TIMING.LOADING_RECHECK_MS);
+  return false;
+}
+
 // ── the step ───────────────────────────────────────────────────────────────
 
 async function advance(tabId) {
@@ -144,7 +199,9 @@ async function advance(tabId) {
   busy.add(tabId);
   try {
     let run = await load(tabId);
-    if (!run || run.status !== 'running') return;
+    if (!run) return;
+    if (run.status === 'paused' && run.pauseKind === 'loading' && !(await resumeIfDrawn(run))) return;
+    if (run.status !== 'running') return;
 
     if (!(await pageReady(tabId))) {
       await pauseRun(run, 'This page didn’t load TailorCV. Reload it, then press Continue.');
@@ -180,6 +237,17 @@ async function advance(tabId) {
       if (outcome === 'stuck') { await pauseRun(run, P.MSG.stuck); return; }
       if (outcome === 'same') P.record(run, 'note', `Nothing changed after “${label}”`, '', Date.now());
     }
+
+    // Judge the page only once it has drawn. A blank page never goes to the
+    // model: it can only say it sees nothing, and the run paused on that.
+    const drawn = await settled(tabId, snap);
+    if (drawn === 'gone') return;
+    if (!drawn) {
+      await pauseRun(run, P.MSG.loading, { kind: 'loading' });
+      schedule(tabId, TIMING.LOADING_RECHECK_MS);
+      return;
+    }
+    snap = drawn;
 
     if (run.clearGate) {
       run.gateClearedFp = P.fingerprint(snap);
@@ -368,6 +436,7 @@ async function handleMessage(msg, sender) {
     run.message = '';
     run.blockers = [];
     run.pauseSource = '';
+    run.pauseKind = '';
     run.pending = null;
     run.noProgress = 0;
     run.clearGate = true;        // the person handled what was on this page
@@ -412,11 +481,24 @@ async function handleMessage(msg, sender) {
       // The form's results view shows the blockers and its own Continue.
       run.status = 'paused';
       run.pauseSource = 'fill';
+      run.pauseKind = '';
       run.message = String(msg.message || '').slice(0, 300);
       run.blockers = (msg.blockers || []).slice(0, 12).map(b => String(b).slice(0, 160));
       run.pending = null;
       P.record(run, 'pause', run.message || 'Paused on the form', '', now);
       await save(run);
+    } else if (msg.kind === 'resumed') {
+      // Workday / Oracle's loop carried on from its own pause: by the person's
+      // Continue, or by itself once the page after a code's Verify drew.
+      if (run.status === 'paused' && run.pauseSource === 'fill') {
+        run.status = 'filling';
+        run.pauseSource = '';
+        run.pauseKind = '';
+        run.message = '';
+        run.blockers = [];
+        P.record(run, 'continue', 'Carrying on', '', now);
+        await save(run);
+      }
     } else if (msg.kind === 'stopped') {
       run.status = 'stopped';
       run.message = 'Stopped. Carry on by hand, or start the agent again.';
@@ -447,7 +529,12 @@ chrome.tabs.onUpdated.addListener(async (tabId, info) => {
   if (info.status !== 'complete') return;
   const run = await load(tabId);
   if (!run) return;
-  if (run.status === 'running') { schedule(tabId, SETTLE_MS); return; }
+  // A load in a tab paused on a blank page (a redirect to the real careers
+  // site, say) is a reason to look again; other pauses wait for the person.
+  if (run.status === 'running' || (run.status === 'paused' && run.pauseKind === 'loading')) {
+    schedule(tabId, SETTLE_MS);
+    return;
+  }
   if (run.status === 'filling') {
     // A full navigation during a fill destroys the script doing it, and it
     // will never report back. A fresh script says it is not filling.

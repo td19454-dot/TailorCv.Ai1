@@ -265,8 +265,10 @@ export function pageBlockers(decisions) {
     } else {
       const now = reprobe(row);
       if (!now) continue;                       // gone from the page
-      if (now.invalid) reason = 'the form rejected this';
-      else if (!now.filled) reason = 'needs an answer';
+      // A form flags every required box still empty once Next is pressed
+      // (Abbott's red "Select Degree"): that is a missing answer, not a refused one.
+      if (!now.filled) reason = 'needs an answer';
+      else if (now.invalid) reason = 'the form rejected this';
     }
     if (reason) {
       seen.add(d.key);

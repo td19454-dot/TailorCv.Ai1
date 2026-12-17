@@ -101,15 +101,32 @@ function visibleInputs(doc, sel) {
   return [...doc.querySelectorAll(sel)].filter(el => !el.closest(OWN_UI) && isNodeVisible(el));
 }
 
-function hasCodeInput(doc) {
-  if (visibleInputs(doc, 'input[autocomplete="one-time-code"]').length) return true;
-  for (const el of visibleInputs(doc, 'input[type="text"], input[type="tel"], input[type="number"], input:not([type])')) {
+// A code page is small: a few boxes and a button, not an application.
+const CODE_PAGE_MAX_INPUTS = 8;
+const CODE_PAGE_WORDS = 'h1, h2, h3, h4, p, label, legend, [role="heading"]';
+
+/**
+ * A box for a one-time code: marked as one, named as one, a row of
+ * single-character boxes, or a small page that says it is asking for a code
+ * (Oracle's "Confirm Your Identity: the verification code was sent to…", whose
+ * six round boxes carry no name of their own).
+ */
+export function hasCodeInput(doc) {
+  const d = doc || globalThis.document;
+  if (visibleInputs(d, 'input[autocomplete="one-time-code"]').length) return true;
+  const typed = visibleInputs(d, 'input[type="text"], input[type="tel"], input[type="number"], input:not([type])');
+  for (const el of typed) {
     const words = [el.name, el.id, el.getAttribute('aria-label'), el.getAttribute('placeholder')].join(' ');
     if (CODE_HINT.test(words)) return true;
   }
   // A row of single-character boxes is a code entry.
-  const singles = visibleInputs(doc, 'input[maxlength="1"]');
-  return singles.length >= 4;
+  if (visibleInputs(d, 'input[maxlength="1"]').length >= 4) return true;
+  if (!typed.length || visibleInputs(d, 'input:not([type="hidden"]), select, textarea').length > CODE_PAGE_MAX_INPUTS) return false;
+  for (const el of d.querySelectorAll(CODE_PAGE_WORDS)) {
+    if (el.closest(OWN_UI) || !isNodeVisible(el)) continue;
+    if (CODE_HINT.test(el.textContent || '')) return true;
+  }
+  return false;
 }
 
 // ── the page's forms ───────────────────────────────────────────────────────

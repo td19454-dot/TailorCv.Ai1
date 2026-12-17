@@ -177,6 +177,16 @@ def test_prompt_marks_forbidden_controls():
     assert "NEVER CLICK" not in line, line
 
 
+def test_the_job_is_a_hint_never_a_reason_to_wait():
+    # LinkedIn's "machine learning engineer" reached a job board's "Artificial
+    # Intelligence Engineer" at Kodiva.ai, and the model paused on the mismatch.
+    prompt = ea.build_prompt(payload(jobTitle="machine learning engineer", jobCompany="Visit LinkedIn"))
+    assert "THE JOB (a hint" in prompt
+    assert "never a reason to wait" in prompt and "nor a reason for low confidence" in prompt
+    head, _, tail = prompt.partition("THE JOB (a hint")
+    assert "Title: machine learning engineer" in tail and "Company: Visit LinkedIn" in tail, tail[:200]
+
+
 def test_rate_limit():
     uid = -12345
     ea._calls.pop(uid, None)
@@ -231,6 +241,7 @@ tests = [
     test_page_text_is_fenced_and_cannot_break_out,
     test_forms_are_described_inside_their_own_fence,
     test_prompt_marks_forbidden_controls,
+    test_the_job_is_a_hint_never_a_reason_to_wait,
     test_rate_limit,
     test_no_session_is_401_before_any_model_call,
 ]
