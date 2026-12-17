@@ -181,8 +181,27 @@ export function decide(rows, ctx, server, state) {
     // Fields known by name: Keka's and Phenom's Experience and Education rows,
     // from that row's own entry, and the date on Lever's disability signature.
     const namedField = entryAnswer(row, ctx) || leverSignatureDate(row, rows, bank) || highSchoolAnswer(row, ctx);
+    if (namedField && namedField.unlisted) {
+      // The entry's own answer is not among this list's options ("Diploma in
+      // Mechanical Engineering" against Abbott's "Technical Diploma (±12 years)"):
+      // the model chooses one of them, told which entry it is for.
+      d.block = namedField.entryText || d.block;
+      const fromServer = answered[String(row.serverIndex != null ? row.serverIndex : position)];
+      const picked = fromServer && String(fromServer.value || '').trim() ? coerce(fromServer.value, row) : null;
+      if (picked !== null) {
+        const confidence = Number(fromServer.confidence) || 0;
+        return done(d, confidence >= AUTOFILL_MIN ? FILL : (confidence >= SUGGEST_MIN ? SUGGEST : ASK),
+                    picked, fromServer.source || 'ai', confidence,
+                    `chosen from this list for ${namedField.entryText || 'this entry'} — check it`);
+      }
+      const why = `your “${truncate(namedField.unlisted, 40)}” isn't one of this list's options — choose one`;
+      if (row.required) return done(d, ASK, '', '', 0, why);
+      d.askable = true;
+      return done(d, SKIP, '', '', 0, why);
+    }
     if (namedField) {
       d.noServer = true;
+      if (namedField.readFirst) d.readFirst = namedField.readFirst;
       if (namedField.ask) return done(d, row.required ? ASK : SKIP, '', '', 0, namedField.ask);
       return namedField.skip ? done(d, SKIP, '', '', 0, namedField.skip)
         : done(d, FILL, namedField.value, 'profile', 0.95,
@@ -826,7 +845,47 @@ function phenomEntryAnswer(row, ctx) {
 
 /** The answer an Experience / Education row's own entry gives this box, or null. */
 function entryAnswer(row, ctx) {
-  return kekaEntryAnswer(row, ctx) || phenomEntryAnswer(row, ctx);
+  const a = kekaEntryAnswer(row, ctx) || phenomEntryAnswer(row, ctx);
+  return a && a.value && (row.kind === 'select' || row.kind === 'combobox') ? entryListAnswer(a.value, row, ctx) : a;
+}
+
+/** Which entry, and which part of it, a Keka / Phenom row's name points to. */
+function entryRef(row, ctx) {
+  const facts = (ctx && ctx.facts) || {};
+  const keka = KEKA_FIELD_RE.exec(fieldName(row));
+  const phenom = keka ? null : PHENOM_ENTRY_RE.exec((row && row.el && row.el.id) || '');
+  const m = keka || phenom;
+  if (!m) return null;
+  const education = /^education$/i.test(m[1]);
+  const entry = ((education ? facts.educationEntries : facts.workExperience) || [])[Number(m[2])] || {};
+  const part = m[3].toLowerCase();
+  const key = !education ? ''
+    : /degree/.test(part) ? 'degree'
+    : /fieldofstudy|major|discipline/.test(part) ? 'major' : '';
+  const entryText = (education ? [entry.school, entry.degree, entry.field] : [entry.title, entry.company])
+    .filter(Boolean).join(' · ');
+  return { key, entryText };
+}
+
+/**
+ * An entry's answer for a box that is a LIST: one of the list's own options,
+ * chosen by the same rules as the profile's ("B.Tech" → "Bachelor's Degree
+ * (±16 years)"). Written as the entry's raw text it matched no option, and the
+ * writer typed it into Abbott's <select>, where Chrome jumps to whatever option
+ * starts with those letters (Phenom, Dec 2026). { value } / { value, readFirst }
+ * / { unlisted, entryText } when the list offers nothing for it.
+ */
+function entryListAnswer(value, row, ctx) {
+  const ref = entryRef(row, ctx) || { key: '', entryText: '' };
+  const options = row.options || [];
+  if (!options.length) {
+    // A list not read yet (a custom box): the writer opens it and chooses a
+    // degree from it in full — see readFirst in write.js.
+    return ref.key === 'degree' ? { value, readFirst: { key: 'degree', stored: value } } : { value };
+  }
+  const picked = coerce(value, Object.assign({}, row, {
+    candidateKey: ref.key, candidates: ref.key ? candidatesFor(ref.key, value, {}) : [] }));
+  return picked !== null ? { value: picked } : { unlisted: value, entryText: ref.entryText };
 }
 
 function done(d, action, value, source, confidence, reason) {

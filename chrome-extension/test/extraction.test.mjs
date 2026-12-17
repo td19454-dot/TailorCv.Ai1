@@ -890,6 +890,133 @@ test('Auto-apply on Oracle: a footer button that is not called Next is never pre
   eq(log.submit, 0);
 });
 
+// JPMC's step before the application: an email and the terms, whose Next works
+// by sending that small form. The press that cancels any submit (right inside
+// the application) left it doing nothing for ~50 s; pressed by hand it moved on
+// at once to "Confirm Your Identity" and a code sent by email.
+function oracleEmailStep(opts = {}) {
+  const page = loadPage(`<!doctype html><html><body><main><div class="apply-flow-email">
+    <h1>Enter your email address.</h1>
+    <p>To get started, enter your email address. Your email address will be used to create and maintain your profile.</p>
+    <form id="emailForm" novalidate>
+      <div class="input-row"><label for="email">Email Address</label>
+        <input id="email" name="email" type="email" aria-required="true"></div>
+      <div class="input-row"><input id="terms" name="terms" type="checkbox">
+        <label for="terms">I agree with the terms and conditions</label></div>
+      <div class="apply-flow-pagination">
+        <button type="button" class="button apply-flow-pagination__button" id="cancel"><span class="button__label">Cancel</span></button>
+        <button type="submit" class="button apply-flow-pagination__button" id="next"><span class="button__label">Next</span></button>
+      </div>
+    </form></div></main></body></html>`,
+  'https://jpmc.fa.oraclecloud.com/hcmUI/CandidateExperience/en/sites/CX_1001/job/210808827/apply/email', true);
+  const doc = page.document;
+  const log = { sends: 0, verify: 0, cancel: 0, next: 0, submit: 0 };
+  doc.getElementById('cancel').addEventListener('click', () => { log.cancel++; });
+  doc.getElementById('emailForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    log.sends++;
+    // Six round boxes with no name of their own, and Verify — not Next.
+    doc.querySelector('main').innerHTML = `<div class="apply-flow-pin">
+      <h1>Confirm Your Identity</h1>
+      <p>The verification code was sent to this email address: ada@example.com. When you get the code, type the code into the field.</p>
+      ${[1, 2, 3, 4, 5, 6].map(n => `<input class="pin-code__input" type="text" id="pin-${n}">`).join('')}
+      <button class="button apply-flow-pagination__button" id="verify"><span class="button__label">Verify</span></button>
+      <a href="#">Send New Code</a></div>`;
+    doc.getElementById('verify').addEventListener('click', () => {
+      log.verify++;
+      // Verify takes a moment, then the application's first page is drawn.
+      setTimeout(() => showApplication(), opts.verifyMs || 2000);
+    });
+  });
+  // The application after Verify: page 1 of 2 with Next, page 2 with Submit.
+  const footer = (at) => `<div class="apply-flow-pagination"><div class="apply-flow-pagination__buttons">
+      <button type="button" class="button apply-flow-pagination__button" id="back" aria-label="Back"><span class="button__label">Back</span></button>
+      <div class="apply-flow-navigation-pages"><ul>${[1, 2].map(n => `<li><a href="#" class="apply-flow-navigation-pages__link${
+        n === at ? ' apply-flow-navigation-pages__link--current' : ''}">${n}</a></li>`).join('')}</ul></div>
+      ${at === 2
+    ? '<button type="button" class="button apply-flow-pagination__button apply-flow-pagination__submit-button" id="submit"><span class="button__label">Submit</span></button>'
+    : '<button type="button" class="button apply-flow-pagination__button" id="next" title="Next" aria-label="Next"><span class="button__label">Next</span></button>'}
+    </div></div>`;
+  function showApplication() {
+    page.window.history.pushState({}, '', page.window.location.href.replace(/apply\/email$/, 'apply/section/1'));
+    doc.querySelector('main').innerHTML = `<section class="apply-flow__content-container">
+      <form class="apply-flow__content apply-flow__content-form" novalidate><div class="apply-flow-page">
+        <div class="apply-flow-section" id="sec">${oracleRow('given', 'Full Name')}${oracleRow('family', 'Email Address')}</div>
+        ${footer(1)}</div></form></section>`;
+    doc.getElementById('next').addEventListener('click', () => {
+      log.next++;
+      if (!doc.getElementById('given').value) return;
+      doc.getElementById('sec').innerHTML = oracleRow('why', 'Email Address');
+      doc.querySelector('.apply-flow-pagination').outerHTML = footer(2);
+      doc.getElementById('submit').addEventListener('click', () => { log.submit++; });
+    });
+  }
+  return { page, doc, log };
+}
+
+/** The person: types the code and presses Verify. */
+function verifyCode(doc) {
+  for (let n = 1; n <= 6; n++) doc.getElementById(`pin-${n}`).value = String(n);
+  doc.getElementById('verify').click();
+}
+
+test('Auto-apply on Oracle: the email step\'s Next is pressed as a click, then the code page pauses at once', async () => {
+  const { page, doc, log } = oracleEmailStep();
+  await startAuto(page);
+  const started = Date.now();
+  ok(await waitForText(page, /verification code you were sent/, 60000),
+     `it pauses for the code: ${doc.getElementById('tailorcv-sidebar').textContent.replace(/\s+/g, ' ').slice(0, 500)}`);
+  eq(log.sends, 1, 'the email form was sent once');
+  ok(Date.now() - started < 15000, `no long wait: ${Date.now() - started} ms`);
+  eq(log.verify, 0, 'Verify is the person\'s');
+  eq(log.cancel, 0);
+});
+
+test('Auto-apply on Oracle: after the person verifies the code it carries on by itself — no Continue', async () => {
+  const { page, doc, log } = oracleEmailStep();
+  await startAuto(page);
+  ok(await waitForText(page, /verification code you were sent/, 60000), 'it pauses for the code');
+  verifyCode(doc);
+  ok(await waitForText(page, /Ready to submit/, 90000),
+     `it fills the application and stops at Submit: ${doc.getElementById('tailorcv-sidebar').textContent.replace(/\s+/g, ' ').slice(0, 500)}`);
+  ok(doc.getElementById('why'), 'it reached page 2');
+  eq(log.next, 1, 'Next pressed once, on page 1');
+  eq(log.submit, 0, 'Submit is NEVER pressed');
+});
+
+test('Auto-apply on Oracle: Continue pressed while Verify is still loading waits for the next page', async () => {
+  // JPMC: Continue landed on the code page mid-Verify; the loop saw the code
+  // boxes, paused again, and Personal Info then loaded under a stopped run.
+  const { page, doc, log } = oracleEmailStep({ verifyMs: 3000 });
+  await startAuto(page);
+  ok(await waitForText(page, /verification code you were sent/, 60000), 'it pauses for the code');
+  verifyCode(doc);
+  doc.getElementById('tcvAfAutoContinue').click();   // the code page is still up
+  ok(await waitForText(page, /Waiting for the page after Verify/, 5000), 'it says it is waiting');
+  ok(await waitForText(page, /Ready to submit/, 90000),
+     `it carries on: ${doc.getElementById('tailorcv-sidebar').textContent.replace(/\s+/g, ' ').slice(0, 500)}`);
+  eq(log.next, 1);
+  eq(log.submit, 0);
+});
+
+test('Auto-apply on Oracle: inside the application a Next still cannot submit the form', async () => {
+  // The email step's ordinary click must not leak into /apply/section/N.
+  const { page, log } = oraclePage({ nextHasNoType: true });
+  await startAuto(page);
+  ok(await waitForText(page, /Ready to submit/, 90000));
+  eq(log.formSubmits, 0);
+});
+
+test('Auto-apply on Oracle: a silent refusal is not pressed again when refilling changes nothing', async () => {
+  // The email step, but Next sends nothing and says nothing (as with the old press).
+  const { page, doc } = oracleEmailStep();
+  let presses = 0;
+  doc.getElementById('next').addEventListener('click', (e) => { presses++; e.preventDefault(); });
+  await startAuto(page);
+  ok(await waitForText(page, /didn.t move on after Next/, 90000), 'it pauses');
+  eq(presses, 1, 'pressed once: the refill changed nothing, so a second press would only wait again');
+});
+
 test('Auto-apply on Oracle: a required question it cannot fill pauses before Next', async () => {
   const { page, doc, log } = oraclePage({ sections: { 2: oracleRow('email-2', 'Email Address') + oracleRow('colour', 'What is your favourite colour?') } });
   await startAuto(page);

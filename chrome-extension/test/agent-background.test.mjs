@@ -55,16 +55,20 @@ function fakeChrome(pages, modelAnswers) {
     },
     webNavigation: { onCreatedNavigationTarget: listeners() },
   };
+  const env = { calls: 0 };
   const fetch = async () => {
+    env.calls += 1;
     const answer = modelAnswers.shift();
     return { ok: true, status: 200, json: async () => answer };
   };
-  return { chrome, store, sent, fetch };
+  return Object.assign(env, { chrome, store, sent, fetch });
 }
 
 function loadBundle(env) {
   const ctx = {
-    self: { __TCV_ENV: { BASE_URL: 'http://test' } },
+    // The loop's page-drawing waits, shortened: real ones are 15 s and 2 min.
+    self: { __TCV_ENV: { BASE_URL: 'http://test' },
+            __TCV_AGENT_TIMING: { READ_MS: 300, LOAD_WAIT_MS: 2500, LOADING_RECHECK_MS: 500, LOADING_WATCH_MS: 20000 } },
     chrome: env.chrome,
     fetch: env.fetch,
     setTimeout, clearTimeout, console, URL, Date, JSON, Promise,
@@ -79,6 +83,7 @@ function fakePage(states, reactions) {
   let at = 0;
   const page = {
     get state() { return at; },
+    go(n) { at = n; },
     handle: async (msg) => {
       if (msg.type === 'AGENT_PING') return { ok: true, filling: false };
       if (msg.type === 'AGENT_SNAPSHOT') return { snapshot: states[at] };
@@ -107,8 +112,10 @@ const waitFor = async (cond, ms, what) => {
   throw new Error(`timed out waiting for ${what}`);
 };
 
+// A drawn page has words; a blank one (text: '') is still loading.
+const WORDS = 'We are hiring an engineer to build payments infrastructure across our platform. '.repeat(4);
 const snap = (over) => Object.assign({
-  url: 'https://acme.com/jobs/1', title: '', headings: [], text: '', step: '',
+  url: 'https://acme.com/jobs/1', title: '', headings: [], text: WORDS, step: '',
   elements: [], form: { present: false, fieldCount: 0, ats: 'generic' }, flags: {},
 }, over);
 
@@ -240,6 +247,83 @@ test('Stop ends the run and tells a filling page to stop', async () => {
   // A late report from the page does not revive it.
   await agent.handleMessage({ type: 'AGENT_EVENT', kind: 'fill_done' }, { tab: { id: 9 } });
   eq(env.store['tcv_agent:9'].status, 'stopped');
+});
+
+// JPMorgan: the browser said "loaded" while the posting was still blank; the
+// model, shown nothing, said it could see nothing, and the run paused on a
+// page that showed APPLY NOW a moment later.
+const BLANK = snap({ url: 'https://jpmc.example/job/1', text: '', elements: [] });
+const LATE_POSTING = snap({ url: 'https://jpmc.example/job/1',
+  elements: [{ id: 'e1', text: 'APPLY NOW', apply: true, region: 'main' }] });
+const CLICK_APPLY = { page: 'job_posting', forms: {}, action: 'click', id: 'e1', confidence: 'high' };
+
+test('a page that draws late is waited for, then judged once — no pause (JPMorgan)', async () => {
+  const pages = {};
+  const env = fakeChrome(pages, [CLICK_APPLY]);
+  const agent = loadBundle(env);
+  pages[13] = fakePage([BLANK, LATE_POSTING], {});
+  setTimeout(() => pages[13].go(1), 1200);   // draws within the wait
+  await agent.handleMessage({ type: 'AGENT_START', job: {} }, { tab: { id: 13 } });
+  await waitFor(() => env.sent.some(([t, type]) => t === 13 && type === 'AGENT_CLICK'), 8000, 'the Apply click');
+  eq(env.calls, 1, 'the model was asked once, about the drawn page');
+  ok(!env.store['tcv_agent:13'].steps.some(s => s.kind === 'pause'), 'never paused');
+  await agent.handleMessage({ type: 'AGENT_STOP' }, { tab: { id: 13 } });
+});
+
+test('a page that stays blank pauses without the model, and carries on by itself once it draws', async () => {
+  const pages = {};
+  const env = fakeChrome(pages, [CLICK_APPLY]);
+  const agent = loadBundle(env);
+  pages[15] = fakePage([BLANK, LATE_POSTING], {});
+  await agent.handleMessage({ type: 'AGENT_START', job: {} }, { tab: { id: 15 } });
+  await waitFor(() => env.store['tcv_agent:15'].status === 'paused', 8000, 'the loading pause');
+  ok(/still loading/.test(env.store['tcv_agent:15'].message), env.store['tcv_agent:15'].message);
+  eq(env.calls, 0, 'a blank page is never sent to the model');
+  // It draws, with no load event and no Continue: the watch notices.
+  pages[15].go(1);
+  await waitFor(() => env.sent.some(([t, type]) => t === 15 && type === 'AGENT_CLICK'), 8000, 'the Apply click');
+  eq(env.calls, 1);
+  ok(env.store['tcv_agent:15'].steps.some(s => s.label === 'The page finished loading'));
+  await agent.handleMessage({ type: 'AGENT_STOP' }, { tab: { id: 15 } });
+});
+
+test('other pauses still wait for the person when the page reloads', async () => {
+  const LOGIN = snap({ url: 'https://acme.com/login', flags: { password: true },
+    elements: [{ id: 'e1', text: 'Sign In' }] });
+  const pages = {};
+  const env = fakeChrome(pages, []);
+  const agent = loadBundle(env);
+  pages[17] = fakePage([LOGIN], {});
+  await agent.handleMessage({ type: 'AGENT_START', job: {} }, { tab: { id: 17 } });
+  await waitFor(() => env.store['tcv_agent:17'].status === 'paused', 8000, 'the sign-in pause');
+  await env.chrome.tabs.onUpdated.fire(17, { status: 'complete' });
+  await new Promise(r => setTimeout(r, 2000));
+  eq(env.store['tcv_agent:17'].status, 'paused');
+  eq(env.calls, 0);
+});
+
+test('a Workday / Oracle hand-off that pauses and resumes is reported as such — the panel never shows a stale "filling"', async () => {
+  const ORACLE = snap({ url: 'https://jpmc.fa.oraclecloud.com/hcmUI/CandidateExperience/en/sites/CX_1001/job/1/apply/email',
+    form: { present: true, fieldCount: 2, ats: 'oracle', certain: true },
+    forms: [{ id: 'f1', heading: 'Enter your email address.', fieldCount: 2, pipeline: true }] });
+  const pages = {};
+  const env = fakeChrome(pages, []);
+  const agent = loadBundle(env);
+  pages[19] = fakePage([ORACLE], {});   // the loop runs in the page; it reports by events
+  await agent.handleMessage({ type: 'AGENT_START', job: {} }, { tab: { id: 19 } });
+  await waitFor(() => env.store['tcv_agent:19'].status === 'filling', 8000, 'filling');
+
+  let res = await agent.handleMessage({ type: 'AGENT_EVENT', kind: 'paused', message: 'Enter the code', blockers: [] }, { tab: { id: 19 } });
+  eq(res.data.status, 'paused', 'the page gets the paused record back');
+  ok(res.data.steps.some(s => s.kind === 'pause' && s.label === 'Enter the code'));
+
+  res = await agent.handleMessage({ type: 'AGENT_EVENT', kind: 'resumed' }, { tab: { id: 19 } });
+  eq(res.data.status, 'filling');
+  ok(res.data.steps.some(s => s.label === 'Carrying on'));
+
+  res = await agent.handleMessage({ type: 'AGENT_EVENT', kind: 'final' }, { tab: { id: 19 } });
+  eq(res.data.status, 'done');
+  eq(env.calls, 0, 'no model call: Oracle\'s own loop drove it');
 });
 
 test('closing the tab drops the run', async () => {

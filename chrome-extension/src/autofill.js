@@ -28,7 +28,7 @@ import { press } from './autofill/tiles.js';
 import * as ui from './autofill/ui.js';
 import { capturePageStructure } from './autofill/capture.js';
 import * as match from './autofill/match.js';
-import { snapshot as agentSnapshot, formRoot as agentFormRoot } from './agent/snapshot.js';
+import { snapshot as agentSnapshot, formRoot as agentFormRoot, hasCodeInput } from './agent/snapshot.js';
 import { click as agentClick } from './agent/act.js';
 import * as agentGuard from './agent/guard.js';
 import { findApplyTarget, easyApplyOnly, controlName } from './agent/apply.js';
@@ -191,6 +191,7 @@ if (!globalThis.__tcvAutofill) {
     agent: {
       snapshot: agentSnapshot,
       formRoot: agentFormRoot,
+      hasCodeInput,
       useFormRoot,
       click: agentClick,
       guard: agentGuard,

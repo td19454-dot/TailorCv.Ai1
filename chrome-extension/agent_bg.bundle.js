@@ -17,8 +17,20 @@
     unsure: "The agent wasn\u2019t sure what to do on this page. Move it on by hand, then press Continue.",
     noForm: "The agent expected a form here and found none. Move the page on by hand, then press Continue.",
     notFilled: "This page would send an application, but the agent hasn\u2019t filled one yet. Check the page, then press Continue.",
-    notApplication: "The agent wasn\u2019t sure which form on this page is the application. Fill it by hand, then press Continue."
+    notApplication: "The agent wasn\u2019t sure which form on this page is the application. Fill it by hand, then press Continue.",
+    loading: "This page is still loading. The agent will carry on when it appears \u2014 or press Continue."
   };
+  var MIN_READABLE_TEXT = 200;
+  var CHROME_REGIONS = ["header", "nav", "footer"];
+  function readable(snap) {
+    if (!snap) return false;
+    const flags = snap.flags || {};
+    if (flags.password || flags.codeInput || flags.easyApplyOnly || flags.atsFinal) return true;
+    if (snap.forms && snap.forms.length || snap.form && snap.form.present) return true;
+    const elements = snap.elements || [];
+    if (elements.some((e) => e.apply && !e.forbidden)) return true;
+    return String(snap.text || "").length >= MIN_READABLE_TEXT && elements.some((e) => !CHROME_REGIONS.includes(e.region));
+  }
   function newRun({ tabId, job, now }) {
     return {
       v: 1,
@@ -29,6 +41,9 @@
       blockers: [],
       pauseSource: "",
       // 'fill' when the form's own results view shows the pause
+      pauseKind: "",
+      // 'loading': the run resumes by itself once the page draws
+      pausedAt: 0,
       job: job || {},
       startedAt: now,
       stepCount: 0,
@@ -163,6 +178,12 @@
   var ADOPT_WINDOW_MS = 15e3;
   var PING_TRIES = 24;
   var PING_MS = 500;
+  var TIMING = Object.assign({
+    READ_MS: 700,
+    LOAD_WAIT_MS: 15e3,
+    LOADING_RECHECK_MS: 3e3,
+    LOADING_WATCH_MS: 2 * 60 * 1e3
+  }, typeof self !== "undefined" && self.__TCV_AGENT_TIMING || {});
   var key = (tabId) => `tcv_agent:${tabId}`;
   var sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   async function load(tabId) {
@@ -219,6 +240,8 @@
     run.message = message;
     run.pending = null;
     run.pauseSource = extra && extra.source || "";
+    run.pauseKind = extra && extra.kind || "";
+    run.pausedAt = Date.now();
     run.blockers = extra && extra.blockers || [];
     record(run, "pause", message, "", Date.now());
     await save(run);
@@ -266,6 +289,35 @@
     }
     await adopt(run, from, tab.id, url);
   }
+  async function settled(tabId, first) {
+    let snap = first;
+    let prevFp = null;
+    const deadline = Date.now() + TIMING.LOAD_WAIT_MS;
+    for (; ; ) {
+      const fp = fingerprint(snap);
+      if (readable(snap) && fp === prevFp) return snap;
+      if (Date.now() >= deadline) return readable(snap) ? snap : null;
+      prevFp = fp;
+      await sleep(TIMING.READ_MS);
+      const fresh = await load(tabId);
+      if (!fresh || fresh.status !== "running") return "gone";
+      snap = await snapshotOf(tabId) || snap;
+    }
+  }
+  async function resumeIfDrawn(run) {
+    const snap = await snapshotOf(run.tabId);
+    if (snap && readable(snap)) {
+      run.status = "running";
+      run.pauseKind = "";
+      run.message = "";
+      record(run, "note", "The page finished loading", "", Date.now());
+      await save(run);
+      await render(run);
+      return true;
+    }
+    if (Date.now() - (run.pausedAt || 0) < TIMING.LOADING_WATCH_MS) schedule(run.tabId, TIMING.LOADING_RECHECK_MS);
+    return false;
+  }
   async function advance(tabId) {
     if (busy.has(tabId)) {
       schedule(tabId, 700);
@@ -274,7 +326,9 @@
     busy.add(tabId);
     try {
       let run = await load(tabId);
-      if (!run || run.status !== "running") return;
+      if (!run) return;
+      if (run.status === "paused" && run.pauseKind === "loading" && !await resumeIfDrawn(run)) return;
+      if (run.status !== "running") return;
       if (!await pageReady(tabId)) {
         await pauseRun(run, "This page didn\u2019t load TailorCV. Reload it, then press Continue.");
         return;
@@ -305,6 +359,14 @@
         }
         if (outcome === "same") record(run, "note", `Nothing changed after \u201C${label}\u201D`, "", Date.now());
       }
+      const drawn = await settled(tabId, snap);
+      if (drawn === "gone") return;
+      if (!drawn) {
+        await pauseRun(run, MSG.loading, { kind: "loading" });
+        schedule(tabId, TIMING.LOADING_RECHECK_MS);
+        return;
+      }
+      snap = drawn;
       if (run.clearGate) {
         run.gateClearedFp = fingerprint(snap);
         run.clearGate = false;
@@ -502,6 +564,7 @@
       run.message = "";
       run.blockers = [];
       run.pauseSource = "";
+      run.pauseKind = "";
       run.pending = null;
       run.noProgress = 0;
       run.clearGate = true;
@@ -547,11 +610,22 @@
       } else if (msg.kind === "paused") {
         run.status = "paused";
         run.pauseSource = "fill";
+        run.pauseKind = "";
         run.message = String(msg.message || "").slice(0, 300);
         run.blockers = (msg.blockers || []).slice(0, 12).map((b) => String(b).slice(0, 160));
         run.pending = null;
         record(run, "pause", run.message || "Paused on the form", "", now);
         await save(run);
+      } else if (msg.kind === "resumed") {
+        if (run.status === "paused" && run.pauseSource === "fill") {
+          run.status = "filling";
+          run.pauseSource = "";
+          run.pauseKind = "";
+          run.message = "";
+          run.blockers = [];
+          record(run, "continue", "Carrying on", "", now);
+          await save(run);
+        }
       } else if (msg.kind === "stopped") {
         run.status = "stopped";
         run.message = "Stopped. Carry on by hand, or start the agent again.";
@@ -578,7 +652,7 @@
     if (info.status !== "complete") return;
     const run = await load(tabId);
     if (!run) return;
-    if (run.status === "running") {
+    if (run.status === "running" || run.status === "paused" && run.pauseKind === "loading") {
       schedule(tabId, SETTLE_MS);
       return;
     }

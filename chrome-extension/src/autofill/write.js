@@ -15,7 +15,7 @@
 // calls) after a dropdown reported success while the form still showed "This
 // field is required".
 
-import { commitMatches, bestOptionMatch, looksLikeDecline, normalizeOptionText, parseLooseDate } from './match.js';
+import { commitMatches, bestOptionMatch, looksLikeDecline, normalizeOptionText, parseLooseDate, isPlaceholderOption } from './match.js';
 import { coerce, candidatesFor, citizenshipOption, degreeEntry, sharesWord } from './plan.js';
 import { scrollIntoView, dismissListbox, reprobe, datePartOf, isNodeVisible, isNodeDrawn, hiddenReason,
          isChosenValue, isChoiceSelected, controlAncestor, readComboboxOptions, picklistButton,
@@ -221,6 +221,15 @@ export function setSelect(el, value) {
   fire(el, 'change');
   blur(el);
   return true;
+}
+
+/** A real <select> holding at least one option that is not a "Please Select". */
+function hasRealOptions(el) {
+  if (!el || (el.tagName || '').toLowerCase() !== 'select' || !el.options) return false;
+  return Array.prototype.some.call(el.options, o => {
+    const label = (o.textContent || '').replace(/\s+/g, ' ').trim();
+    return label && !isPlaceholderOption(label);
+  });
 }
 
 // ── checkbox / radio ─────────────────────────────────────────
@@ -1866,8 +1875,13 @@ export async function applyDecision(decision) {
       }
       wrote = setSelect(row.el, value);
       // A "select" that has no real <option> children is a custom widget
-      // wearing a select's clothes.
-      if (!wrote) wrote = await commitCombobox(row, value, decision.candidates, decision.readFirst, decision.drill);
+      // wearing a select's clothes. A real <select> with options is never typed
+      // into: its options are all there already, and typing only makes Chrome
+      // jump to whichever starts with those letters — "Higher Secondary" became
+      // "Higher Degree" on Abbott's Degree (Dec 2026).
+      if (!wrote && !hasRealOptions(row.el)) {
+        wrote = await commitCombobox(row, value, decision.candidates, decision.readFirst, decision.drill);
+      }
       break;
     case 'combobox':
       wrote = decision.hierarchy && isWorkdayPrompt(row.el)

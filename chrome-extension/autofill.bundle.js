@@ -3683,8 +3683,29 @@ Zimbabwe|Zimbabwean
         return done(d, SKIP, row.value, "", 0, "already filled in");
       }
       const namedField = entryAnswer(row, ctx) || leverSignatureDate(row, rows, bank) || highSchoolAnswer(row, ctx);
+      if (namedField && namedField.unlisted) {
+        d.block = namedField.entryText || d.block;
+        const fromServer2 = answered[String(row.serverIndex != null ? row.serverIndex : position)];
+        const picked = fromServer2 && String(fromServer2.value || "").trim() ? coerce(fromServer2.value, row) : null;
+        if (picked !== null) {
+          const confidence = Number(fromServer2.confidence) || 0;
+          return done(
+            d,
+            confidence >= AUTOFILL_MIN ? FILL : confidence >= SUGGEST_MIN ? SUGGEST : ASK,
+            picked,
+            fromServer2.source || "ai",
+            confidence,
+            `chosen from this list for ${namedField.entryText || "this entry"} \u2014 check it`
+          );
+        }
+        const why = `your \u201C${truncate(namedField.unlisted, 40)}\u201D isn't one of this list's options \u2014 choose one`;
+        if (row.required) return done(d, ASK, "", "", 0, why);
+        d.askable = true;
+        return done(d, SKIP, "", "", 0, why);
+      }
       if (namedField) {
         d.noServer = true;
+        if (namedField.readFirst) d.readFirst = namedField.readFirst;
         if (namedField.ask) return done(d, row.required ? ASK : SKIP, "", "", 0, namedField.ask);
         return namedField.skip ? done(d, SKIP, "", "", 0, namedField.skip) : done(
           d,
@@ -4137,7 +4158,33 @@ Zimbabwe|Zimbabwean
     return null;
   }
   function entryAnswer(row, ctx) {
-    return kekaEntryAnswer(row, ctx) || phenomEntryAnswer(row, ctx);
+    const a = kekaEntryAnswer(row, ctx) || phenomEntryAnswer(row, ctx);
+    return a && a.value && (row.kind === "select" || row.kind === "combobox") ? entryListAnswer(a.value, row, ctx) : a;
+  }
+  function entryRef(row, ctx) {
+    const facts = ctx && ctx.facts || {};
+    const keka = KEKA_FIELD_RE.exec(fieldName(row));
+    const phenom = keka ? null : PHENOM_ENTRY_RE.exec(row && row.el && row.el.id || "");
+    const m = keka || phenom;
+    if (!m) return null;
+    const education = /^education$/i.test(m[1]);
+    const entry = ((education ? facts.educationEntries : facts.workExperience) || [])[Number(m[2])] || {};
+    const part = m[3].toLowerCase();
+    const key = !education ? "" : /degree/.test(part) ? "degree" : /fieldofstudy|major|discipline/.test(part) ? "major" : "";
+    const entryText = (education ? [entry.school, entry.degree, entry.field] : [entry.title, entry.company]).filter(Boolean).join(" \xB7 ");
+    return { key, entryText };
+  }
+  function entryListAnswer(value, row, ctx) {
+    const ref = entryRef(row, ctx) || { key: "", entryText: "" };
+    const options = row.options || [];
+    if (!options.length) {
+      return ref.key === "degree" ? { value, readFirst: { key: "degree", stored: value } } : { value };
+    }
+    const picked = coerce(value, Object.assign({}, row, {
+      candidateKey: ref.key,
+      candidates: ref.key ? candidatesFor(ref.key, value, {}) : []
+    }));
+    return picked !== null ? { value: picked } : { unlisted: value, entryText: ref.entryText };
   }
   function done(d, action, value, source, confidence, reason) {
     d.action = action;
@@ -5651,6 +5698,13 @@ ${lines.join("\n")}`;
     blur(el);
     return true;
   }
+  function hasRealOptions(el) {
+    if (!el || (el.tagName || "").toLowerCase() !== "select" || !el.options) return false;
+    return Array.prototype.some.call(el.options, (o) => {
+      const label = (o.textContent || "").replace(/\s+/g, " ").trim();
+      return label && !isPlaceholderOption(label);
+    });
+  }
   function setChoice(row, value) {
     const buttons = (row.members || []).filter((el) => el && el.isConnected);
     const labels = buttons.map((b) => (b.textContent || "").replace(/\s+/g, " ").trim());
@@ -6898,7 +6952,9 @@ ${lines.join("\n")}`;
           break;
         }
         wrote = setSelect(row.el, value);
-        if (!wrote) wrote = await commitCombobox(row, value, decision.candidates, decision.readFirst, decision.drill);
+        if (!wrote && !hasRealOptions(row.el)) {
+          wrote = await commitCombobox(row, value, decision.candidates, decision.readFirst, decision.drill);
+        }
         break;
       case "combobox":
         wrote = decision.hierarchy && isWorkdayPrompt(row.el) ? await commitHierarchyPick(
@@ -7923,8 +7979,8 @@ ${lines.join("\n")}`;
       } else {
         const now2 = reprobe(row);
         if (!now2) continue;
-        if (now2.invalid) reason = "the form rejected this";
-        else if (!now2.filled) reason = "needs an answer";
+        if (!now2.filled) reason = "needs an answer";
+        else if (now2.invalid) reason = "the form rejected this";
       }
       if (reason) {
         seen.add(d.key);
@@ -9666,14 +9722,23 @@ ${lists.join("\n")}` : "");
   function visibleInputs(doc, sel) {
     return [...doc.querySelectorAll(sel)].filter((el) => !el.closest(OWN_UI4) && isNodeVisible(el));
   }
+  var CODE_PAGE_MAX_INPUTS = 8;
+  var CODE_PAGE_WORDS = 'h1, h2, h3, h4, p, label, legend, [role="heading"]';
   function hasCodeInput(doc) {
-    if (visibleInputs(doc, 'input[autocomplete="one-time-code"]').length) return true;
-    for (const el of visibleInputs(doc, 'input[type="text"], input[type="tel"], input[type="number"], input:not([type])')) {
+    const d = doc || globalThis.document;
+    if (visibleInputs(d, 'input[autocomplete="one-time-code"]').length) return true;
+    const typed = visibleInputs(d, 'input[type="text"], input[type="tel"], input[type="number"], input:not([type])');
+    for (const el of typed) {
       const words = [el.name, el.id, el.getAttribute("aria-label"), el.getAttribute("placeholder")].join(" ");
       if (CODE_HINT.test(words)) return true;
     }
-    const singles = visibleInputs(doc, 'input[maxlength="1"]');
-    return singles.length >= 4;
+    if (visibleInputs(d, 'input[maxlength="1"]').length >= 4) return true;
+    if (!typed.length || visibleInputs(d, 'input:not([type="hidden"]), select, textarea').length > CODE_PAGE_MAX_INPUTS) return false;
+    for (const el of d.querySelectorAll(CODE_PAGE_WORDS)) {
+      if (el.closest(OWN_UI4) || !isNodeVisible(el)) continue;
+      if (CODE_HINT.test(el.textContent || "")) return true;
+    }
+    return false;
   }
   function fieldLabel(el) {
     const d = el.ownerDocument;
@@ -9926,7 +9991,8 @@ ${lists.join("\n")}` : "");
     unsure: "The agent wasn\u2019t sure what to do on this page. Move it on by hand, then press Continue.",
     noForm: "The agent expected a form here and found none. Move the page on by hand, then press Continue.",
     notFilled: "This page would send an application, but the agent hasn\u2019t filled one yet. Check the page, then press Continue.",
-    notApplication: "The agent wasn\u2019t sure which form on this page is the application. Fill it by hand, then press Continue."
+    notApplication: "The agent wasn\u2019t sure which form on this page is the application. Fill it by hand, then press Continue.",
+    loading: "This page is still loading. The agent will carry on when it appears \u2014 or press Continue."
   };
   function urlNoHash(url) {
     return String(url || "").split("#")[0];
@@ -10079,6 +10145,7 @@ ${lists.join("\n")}` : "");
       agent: {
         snapshot,
         formRoot,
+        hasCodeInput,
         useFormRoot,
         click,
         guard: guard_exports,

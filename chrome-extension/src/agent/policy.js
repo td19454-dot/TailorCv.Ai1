@@ -41,7 +41,30 @@ export const MSG = {
   noForm: 'The agent expected a form here and found none. Move the page on by hand, then press Continue.',
   notFilled: 'This page would send an application, but the agent hasn’t filled one yet. Check the page, then press Continue.',
   notApplication: 'The agent wasn’t sure which form on this page is the application. Fill it by hand, then press Continue.',
+  loading: 'This page is still loading. The agent will carry on when it appears — or press Continue.',
 };
+
+// Page words below this, with no form and no Apply, are a page still drawing.
+const MIN_READABLE_TEXT = 200;
+const CHROME_REGIONS = ['header', 'nav', 'footer'];
+
+/**
+ * Whether a page has drawn enough to be judged. Careers sites render with
+ * script after the browser's "loaded" event: JPMorgan's posting was read while
+ * still blank, the model rightly said it could see nothing, and the run paused
+ * on a page that showed APPLY NOW a moment later. A blank page is never sent
+ * to the model; the loop waits for this instead.
+ */
+export function readable(snap) {
+  if (!snap) return false;
+  const flags = snap.flags || {};
+  if (flags.password || flags.codeInput || flags.easyApplyOnly || flags.atsFinal) return true;
+  if ((snap.forms && snap.forms.length) || (snap.form && snap.form.present)) return true;
+  const elements = snap.elements || [];
+  if (elements.some(e => e.apply && !e.forbidden)) return true;
+  return String(snap.text || '').length >= MIN_READABLE_TEXT
+    && elements.some(e => !CHROME_REGIONS.includes(e.region));
+}
 
 export function newRun({ tabId, job, now }) {
   return {
@@ -51,6 +74,8 @@ export function newRun({ tabId, job, now }) {
     message: '',
     blockers: [],
     pauseSource: '',          // 'fill' when the form's own results view shows the pause
+    pauseKind: '',            // 'loading': the run resumes by itself once the page draws
+    pausedAt: 0,
     job: job || {},
     startedAt: now,
     stepCount: 0,
