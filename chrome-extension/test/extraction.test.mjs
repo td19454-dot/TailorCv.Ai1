@@ -76,6 +76,8 @@ function loadPage(html, url, withAutofill, opts) {
       case 'JOB_FETCH': return { data: options.fetched || {} };
       // The autofill plan endpoint, when a test supplies one.
       case 'AF_PLAN': return { data: options.plan ? options.plan(msg.payload) : null };
+      // The agent run the worker holds for this tab, when a test supplies one.
+      case 'AGENT_STATUS': return { data: options.agentStatus ? options.agentStatus() : null };
       default: return { data: null };
     }
   };
@@ -1207,6 +1209,81 @@ test('LinkedIn (hashed classes): the company and its logo come from the /company
   ok(img, 'the avatar shows the logo, not a letter');
   eq(img && img.getAttribute('src'),
      'https://media.licdn.com/dms/image/v2/C4E0/company-logo_100_100/bofa.png');
+});
+
+// LinkedIn's search page after its Dec 2026 redesign, shaped from the live
+// GoldenSource card: hashed classes, no <h1>, the title a link to the job's own
+// /jobs/view/<id>, and a tab title that is the search. Read as it was, the role
+// was "machine learning engineer" and the company "Visit LinkedIn".
+const linkedInSearch = (id, title, company, slug) => `<!doctype html><html><head><title>machine learning engineer | LinkedIn</title></head><body>
+  <input aria-label="Search by title, skill, or company" value="machine learning engineer">
+  <ul class="kq9x1">
+    <li><a href="https://www.linkedin.com/jobs/view/999/?trackingId=x">Machine Learning Engineer</a><span>Vastika Inc</span><span>Easy Apply</span></li>
+    <li><a href="https://www.linkedin.com/jobs/view/${id}/?trackingId=x">${title}</a><span>${company}</span></li>
+  </ul>
+  <a href="https://www.linkedin.com/help/">Visit LinkedIn</a>
+  <div class="dpfkfm dpfjhq">
+    <div class="dpfkfm dpfayy"><div class="dpfayy dpfg3y">
+      <div class="dpfayq"><a class="dpfkq1" href="https://www.linkedin.com/company/${slug}/life/" aria-label="Company, ${company}.">
+        <div class="dpfg4m"><figure class="dpfkhp"></figure><p class="dpfjr9"><a class="dpfewa" href="https://www.linkedin.com/company/${slug}/life/">${company}</a></p></div></a></div>
+      <button class="dpfj6u" type="button" aria-label="More options"><span></span></button></div>
+    <div class="dpfayq"><p class="dpfjr9"><a class="dpffvv" href="https://www.linkedin.com/jobs/view/${id}/?trackingId=x&amp;alternateChannel=search">${title}</a></p></div>
+    <p class="dpfjr9"><span>Mumbai, Maharashtra, India</span> · <span>2 months ago</span></p></div>
+    <div class="dpfayy"><a class="dpfj6u dpfj6t" aria-label="Apply on company website"
+      href="https://www.linkedin.com/safety/go/?url=https%3A%2F%2Fwww.example.com%2Fcareers">Apply</a>
+      <button class="dpfj6u" type="button">Save</button></div>
+  </div>
+  <div class="m3n4b5"><h2>About the job</h2><p>${JD_TEXT}</p></div></body></html>`;
+
+test('LinkedIn search (redesigned card): the open job\'s title and company, not the search or "Visit LinkedIn"', async () => {
+  const page = loadPage(linkedInSearch('4486773259', 'AI Engineer', 'GoldenSource', 'goldensource'),
+    'https://www.linkedin.com/jobs/search-results/?currentJobId=4486773259&keywords=machine%20learning%20engineer', true);
+  ok(await waitForText(page, /AI Engineer/, 10000), 'the job view shows the card\'s title');
+  const panel = page.document.getElementById('tailorcv-sidebar').textContent;
+  ok(/GoldenSource/.test(panel), 'the company from the card');
+  notOk(/machine learning engineer/i.test(panel), 'never the search words');
+  notOk(/Visit LinkedIn|Vastika/.test(panel), 'nothing from other links or other jobs in the list');
+});
+
+test('LinkedIn search: picking another job reads that job\'s card', async () => {
+  const page = loadPage(linkedInSearch('4486773259', 'AI Engineer', 'GoldenSource', 'goldensource'),
+    'https://www.linkedin.com/jobs/search-results/?currentJobId=4486773259&keywords=ml', true);
+  ok(await waitForText(page, /AI Engineer/, 10000), 'the first job');
+  const next = new page.window.DOMParser().parseFromString(
+    linkedInSearch('4481112222', 'Generative AI Engineer', 'Recro', 'recro'), 'text/html');
+  page.document.title = next.title;
+  page.document.querySelector('.dpfkfm.dpfjhq').replaceWith(page.document.importNode(next.querySelector('.dpfkfm.dpfjhq'), true));
+  page.window.history.pushState({}, '', 'https://www.linkedin.com/jobs/search-results/?currentJobId=4481112222&keywords=ml');
+  page.window.dispatchEvent(new page.window.PopStateEvent('popstate'));
+  ok(await waitForText(page, /Generative AI Engineer/, 6000), 'the new job\'s title');
+  ok(/Recro/.test(page.document.getElementById('tailorcv-sidebar').textContent), 'the new job\'s company');
+});
+
+// A run paused on an Easy Apply posting held the panel after the person picked
+// another job in the list: no Start Application for the new job, and Continue
+// resumed the old one ("This job uses LinkedIn Easy Apply" on GoldenSource).
+test('LinkedIn: picking another job ends a paused run there, and the new job shows Start Application', async () => {
+  const OLD = 'https://www.linkedin.com/jobs/search-results/?currentJobId=111&keywords=ml';
+  let run = { status: 'paused', message: 'This job uses LinkedIn Easy Apply.', blockers: [], pauseSource: '',
+              job: { role: 'Data Scientist I', company: 'Bank of America', url: OLD }, steps: [], stepCount: 0 };
+  const page = loadPage(LINKEDIN_NEW_UI, OLD, true, { agentStatus: () => run });
+  ok(await waitForText(page, /Paused — needs you/, 10000), 'the paused run holds the panel');
+
+  // The same job re-routed (LinkedIn rewrites its tracking params): the run stays.
+  page.window.history.pushState({}, '', `${OLD}&refId=abc`);
+  page.window.dispatchEvent(new page.window.PopStateEvent('popstate'));
+  await new Promise(r => setTimeout(r, 1800));
+  eq(page.sent.filter(m => m.type === 'AGENT_DROP').length, 0, 'the same posting keeps its run');
+
+  page.document.querySelector('h1').textContent = 'AI Engineer';
+  page.window.history.pushState({}, '', 'https://www.linkedin.com/jobs/search-results/?currentJobId=222&keywords=ml');
+  page.window.dispatchEvent(new page.window.PopStateEvent('popstate'));
+  run = null;   // the worker has dropped it
+  ok(await waitForText(page, /Start Application/, 6000), 'the new job offers Start Application');
+  eq(page.sent.filter(m => m.type === 'AGENT_DROP').length, 1, 'the old run was ended');
+  notOk(/Paused — needs you|Easy Apply/.test(page.document.getElementById('tailorcv-sidebar').textContent),
+        'nothing of the old run is left on screen');
+  ok(await waitForText(page, /AI Engineer/, 3000), 'the panel is about the job now open');
 });
 
 const CAREERS_SITE = `<!doctype html><html><head>

@@ -1644,6 +1644,40 @@ test('the terms permission does not tick marketing or talent-pool opt-ins', () =
   }
 });
 
+// The apply agent creating an account or a profile: a required Terms box is
+// the only way past the page, so the agent ticks it — never a marketing box,
+// never a statement that the answers are true.
+test('an agent run ticks a required Terms / Privacy box, with the permission off', () => {
+  const ctx = { answerBank: {}, agentRun: true };
+  for (const label of ['I agree to the Terms of Service and Privacy Policy*',
+    'By creating an account, you accept our Terms and Conditions']) {
+    const d = p.decide([termsBox(label)], ctx, null, null)[0];
+    eq(d.action, p.FILL, `${label} -> ${d.action}: ${d.reason}`);
+    eq(d.value, 'yes');
+    ok(/ticked by the agent/.test(d.reason));
+  }
+});
+
+test('an agent run never ticks a marketing box, an optional box, or an "I certify"', () => {
+  const ctx = { answerBank: {}, agentRun: true };
+  for (const label of ['I agree to receive marketing emails and job alerts', 'Subscribe to our newsletter',
+    'I certify that the information I have provided is true and complete',
+    'I acknowledge that the information above is accurate', 'I attest to the above']) {
+    const d = p.decide([termsBox(label)], ctx, null, null)[0];
+    notOk(d.action === p.FILL && /ticked by the agent/.test(d.reason), `${label} -> ${d.action}: ${d.reason}`);
+  }
+  const optional = field('I agree to the Terms of Service', { kind: 'checkbox', required: false,
+    options: [{ value: 'on', label: 'I agree to the Terms of Service' }] });
+  const d = p.decide([optional], ctx, null, null)[0];
+  notOk(/ticked by the agent/.test(d.reason || ''), 'an optional box is left alone');
+});
+
+test('without the agent, a required Terms box takes the usual path', () => {
+  const d = p.decide([termsBox('I agree to the Terms of Service')], { answerBank: {} }, null, null)[0];
+  notOk(/ticked by the agent/.test(d.reason || ''));
+  eq(p.fieldsForServer([d]).length, 1, 'asked of the server as before');
+});
+
 // Oracle Candidate Experience (jpmc.fa.oraclecloud.com): "Country code" beside
 // the phone number, options worded "+91 (India)".
 test('a phone "Country code" is answered from the stored phone, in the list\'s own wording', () => {

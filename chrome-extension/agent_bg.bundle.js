@@ -8,7 +8,8 @@
   var MSG = {
     done: "Reached the review page. Check everything, then click Submit yourself.",
     easyApply: "This job uses LinkedIn Easy Apply. The agent only handles applications on the company\u2019s own site \u2014 fill this one on LinkedIn.",
-    password: "Sign in or create your account on this page, then press Continue.",
+    typePassword: "Type a password for your new account (in both boxes if asked), then press Continue \u2014 the agent creates the account.",
+    signIn: "Sign in on this page, then press Continue.",
     code: "Enter the verification code you were sent, then press Continue.",
     steps: `Stopped after ${MAX_STEPS} steps \u2014 check where the application is, then press Continue.`,
     time: "This application has been running for 20 minutes \u2014 check where it is, then press Continue.",
@@ -52,10 +53,14 @@
       // formKey -> fills
       filledPages: 0,
       // application pages filled so far: "done" needs one
+      profilePages: 0,
+      // sign-up / profile pages filled: never count towards "done"
       clicked: {},
       // clickKey -> 1
       noProgress: 0,
       gateClearedFp: "",
+      fillPurpose: "",
+      // what the fill under way is: application | profile | account
       pending: null
       // { kind: 'click', fp, label, at, expectTab } | { kind: 'fill', key, at }
     };
@@ -108,15 +113,31 @@
     const known = knownForm(snap);
     if (known) {
       const key2 = formKey(snap, known.id);
-      if (!run.filled[key2]) return { type: "fill", key: key2, formId: known.id, label: known.heading || "" };
+      if (!run.filled[key2]) return { type: "fill", key: key2, formId: known.id, label: known.heading || "", purpose: "application" };
     }
     if (flags.atsFinal) return { type: "done", message: MSG.done };
-    const fp = fingerprint(snap);
-    if (run.gateClearedFp !== fp) {
-      if (flags.codeInput) return pause(MSG.code);
-      if (flags.password) return pause(MSG.password);
-    }
+    if (flags.codeInput && run.gateClearedFp !== fingerprint(snap)) return pause(MSG.code);
     return { type: "ask_model" };
+  }
+  var FILLABLE = ["application", "profile", "account"];
+  var FINISH_PURPOSES = ["profile", "account"];
+  var NOT_FINISH_PAGES = ["application_form", "review", "confirmation"];
+  var APPLICATION_WORDS = /\b(application|apply)\b/i;
+  function finishAllowed(el, snap, resp) {
+    const forms = resp && resp.forms || {};
+    if (!el || el.forbidden !== "submit" || el.disabled || !el.form) return false;
+    if (!FINISH_PURPOSES.includes(forms[el.form])) return false;
+    if (NOT_FINISH_PAGES.includes(resp && resp.page)) return false;
+    if (APPLICATION_WORDS.test(`${el.text || ""} ${el.aria || ""}`)) return false;
+    return String(snap && snap.form && snap.form.ats || "generic").toLowerCase() === "generic";
+  }
+  function passwordPause(el, snap, resp) {
+    if (!el.form || el.tag === "a") return null;
+    const purpose = (resp && resp.forms || {})[el.form];
+    if (purpose !== "account" && purpose !== "sign_in") return null;
+    const form = (snap && snap.forms || []).find((f) => f.id === el.form);
+    if (!form || !form.passwordEmpty) return null;
+    return pause(purpose === "account" ? MSG.typePassword : MSG.signIn);
   }
   function fromModel(run, snap, resp) {
     const r = resp || {};
@@ -125,18 +146,24 @@
     if (r.action === "click") {
       const el = (snap && snap.elements || []).find((e) => e.id === r.id);
       if (!el) return pause(MSG.unsure);
-      if (el.forbidden === "submit" || el.forbidden === "form_submit") return reachedEnd(run);
-      if (el.forbidden || el.disabled) return pause(MSG.unsure);
+      const finish = finishAllowed(el, snap, r);
+      if (!finish && (el.forbidden === "submit" || el.forbidden === "form_submit")) return reachedEnd(run);
+      if (el.forbidden && !finish || el.disabled) return pause(MSG.unsure);
+      const waitForPassword = passwordPause(el, snap, r);
+      if (waitForPassword) return waitForPassword;
       if (run.clicked[clickKey(fingerprint(snap), el)]) return pause(MSG.repeat);
-      return { type: "click", id: el.id, label: el.text || el.aria, reason };
+      const move = { type: "click", id: el.id, label: el.text || el.aria, reason };
+      if (finish) move.finishForm = el.form;
+      return move;
     }
     if (r.action === "fill_form") {
       const form = (snap && snap.forms || []).find((f) => f.id === r.form);
       if (!form) return pause(MSG.noForm);
-      if (!r.forms || r.forms[form.id] !== "application") return pause(MSG.notApplication);
+      const purpose = r.forms && r.forms[form.id];
+      if (!FILLABLE.includes(purpose)) return pause(MSG.notApplication);
       const key2 = formKey(snap, form.id);
       if ((run.filled[key2] || 0) >= MAX_FILLS_PER_STEP) return pause(reason || MSG.unsure);
-      return { type: "fill", key: key2, formId: form.id, label: form.heading || "", reason };
+      return { type: "fill", key: key2, formId: form.id, label: form.heading || "", reason, purpose };
     }
     if (r.action === "done") return reachedEnd(run);
     if (r.action === "wait_for_user") return pause(reason || MSG.unsure);
@@ -160,7 +187,11 @@
       message: run.message,
       blockers: run.blockers || [],
       pauseSource: run.pauseSource || "",
-      job: { role: run.job && run.job.role || "", company: run.job && run.job.company || "" },
+      job: {
+        role: run.job && run.job.role || "",
+        company: run.job && run.job.company || "",
+        url: run.job && run.job.url || ""
+      },
       steps: run.steps.slice(-12),
       stepCount: run.stepCount
     };
@@ -382,6 +413,12 @@
       busy.delete(tabId);
     }
   }
+  var FILLING = {
+    application: "Filling the application form",
+    profile: "Filling the profile",
+    account: "Filling the sign-up form"
+  };
+  var FILLED = { application: "Filled this page", profile: "Filled the profile", account: "Filled the sign-up form" };
   async function execute(run, snap, move) {
     const now = Date.now();
     if (move.type === "pause") {
@@ -396,8 +433,15 @@
       run.stepCount += 1;
       run.filled[move.key] = (run.filled[move.key] || 0) + 1;
       run.status = "filling";
+      run.fillPurpose = move.purpose || "application";
       run.pending = { kind: "fill", key: move.key, at: now };
-      record(run, "fill", move.label ? `Filling \u201C${move.label}\u201D` : "Filling the application form", move.reason || "", now);
+      record(
+        run,
+        "fill",
+        move.label ? `Filling \u201C${move.label}\u201D` : FILLING[run.fillPurpose] || FILLING.application,
+        move.reason || "",
+        now
+      );
       await save(run);
       await render(run);
       let res = null;
@@ -418,7 +462,7 @@
       run.clicked[clickKey(fp, { text: move.label })] = 1;
       let res = null;
       try {
-        res = await toTab(run.tabId, { type: "AGENT_CLICK", id: move.id });
+        res = await toTab(run.tabId, { type: "AGENT_CLICK", id: move.id, finishForm: move.finishForm || "" });
       } catch (_) {
         res = null;
       }
@@ -481,6 +525,7 @@
       hasFile: !!f.hasFile,
       hasEmail: !!f.hasEmail,
       hasPassword: !!f.hasPassword,
+      passwordEmpty: !!f.passwordEmpty,
       framed: !!f.framed,
       pipeline: !!f.pipeline
     };
@@ -556,6 +601,12 @@
       }
       return { data: publicView(run2) };
     }
+    if (msg.type === "AGENT_DROP") {
+      clearTimeout(timers.get(tabId));
+      timers.delete(tabId);
+      await drop(tabId);
+      return { data: null };
+    }
     const run = await load(tabId);
     if (msg.type === "AGENT_STATUS") return { data: publicView(run) };
     if (!run) return { error: "no_run" };
@@ -600,8 +651,13 @@
         run.pending = null;
         run.pauseSource = "";
         const n = Number(msg.filled) || 0;
-        if (!msg.noForm) run.filledPages = (run.filledPages || 0) + 1;
-        record(run, "filled", `Filled this page${n ? ` (${n} field${n === 1 ? "" : "s"})` : ""}`, "", now);
+        const purpose = run.fillPurpose || "application";
+        if (!msg.noForm) {
+          if (purpose === "application") run.filledPages = (run.filledPages || 0) + 1;
+          else run.profilePages = (run.profilePages || 0) + 1;
+        }
+        run.fillPurpose = "";
+        record(run, "filled", `${FILLED[purpose] || FILLED.application}${n ? ` (${n} field${n === 1 ? "" : "s"})` : ""}`, "", now);
         await save(run);
         schedule(tabId, SETTLE_MS);
       } else if (msg.kind === "final") {

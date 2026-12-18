@@ -292,10 +292,11 @@
       if (jdEl && (jdEl.innerText || '').trim()) break;
       jdEl = null;
     }
+    const card = linkedInTopCard();
     return {
       jd_string: clean(jd),
       role: guessRole(jdEl),
-      company: cleanCompany(clean(textOf(a.company))),
+      company: (card && card.company) || cleanCompany(clean(textOf(a.company))),
       source: 'adapter',
     };
   }
@@ -517,6 +518,9 @@
   // Strip the unread-count prefix, unwrap "<company> hiring <role> in <place>",
   // then take the first segment that survives looksLikeRole.
   function roleFromDocumentTitle() {
+    // On LinkedIn's search and collections pages the tab title is the search
+    // ("machine learning engineer | LinkedIn"), never the open job.
+    if (LINKEDIN_HOST.test(location.hostname) && !/^\/jobs\/view\/\d+/.test(location.pathname)) return '';
     const t = (document.title || '').replace(/^\(\d+\+?\)\s*/, '').trim();
     if (!t) return '';
 
@@ -533,12 +537,65 @@
     return '';
   }
 
+  const LINKEDIN_HOST = /(^|\.)linkedin\.com$/i;
+
+  /** The LinkedIn posting this page shows: ?currentJobId= on a list, /jobs/view/<id> alone. */
+  function linkedInJobId() {
+    if (!LINKEDIN_HOST.test(location.hostname)) return '';
+    return new URLSearchParams(location.search).get('currentJobId')
+      || (location.pathname.match(/^\/jobs\/view\/(\d+)/) || [])[1] || '';
+  }
+
+  /**
+   * The open job's card on LinkedIn, read by what its redesigns keep rather
+   * than by class names (hashed — "dpfj6u" — since Dec 2026): the title is a
+   * link to /jobs/view/<this job's id>, and the company a /company/ link in the
+   * same card as the job's Apply. With no title element left, the tab title
+   * gave "machine learning engineer" — the search box — as the role, and the
+   * company was "Visit LinkedIn". { role, company } or null.
+   */
+  function linkedInTopCard() {
+    const id = linkedInJobId();
+    if (!id) return null;
+    const ours = el => !el.closest('#tailorcv-sidebar, [hidden], [aria-hidden="true"]');
+    const titleOf = a => clean((a.textContent || '').replace(/\s+/g, ' ').trim());
+    const links = Array.from(document.querySelectorAll(`a[href*="/jobs/view/${id}"]`))
+      .filter(a => ours(a) && looksLikeRole(titleOf(a)));
+    if (!links.length) return null;
+    // The card holding the job's own Apply: the results list beside it links to
+    // the same job, inside a card of its own.
+    let card = null;
+    let title = null;
+    const applies = Array.from(document.querySelectorAll('a[href], button'))
+      .filter(el => ours(el) && /^\s*(easy\s+)?apply\s*$/i.test(el.textContent || ''));
+    for (const apply of applies) {
+      let node = apply.parentElement;
+      for (let i = 0; i < 10 && node && node !== document.body && !title; i++, node = node.parentElement) {
+        title = links.find(a => node.contains(a)) || null;
+        if (title) card = node;
+      }
+      if (title) break;
+    }
+    // A closed posting has no Apply: its title outside the results list.
+    if (!title) title = links.find(a => !a.closest('li')) || links[0];
+    let company = '';
+    for (const a of card ? card.querySelectorAll('a[href*="/company/"]') : companyLinksNear(title)) {
+      const aria = ((a.getAttribute('aria-label') || '').match(/^company,\s*(.+?)\.?$/i) || [])[1] || '';
+      company = companyFromLink(a) || aria.trim();
+      if (company) break;
+    }
+    return { role: titleOf(title), company: cleanCompany(company) };
+  }
+
   // scopeEl is the JD container we already matched. Headings inside it (or in
   // its nearest few ancestors) belong to *this* posting; anything the page-wide
   // scan finds afterwards may belong to some other job card on the page.
   function guessRole(scopeEl) {
     const fromLd = roleFromJsonLd();
     if (fromLd) return fromLd;
+
+    const card = linkedInTopCard();
+    if (card && card.role) return card.role;
 
     const adapter = adapterForHost();
     if (adapter) {
@@ -739,6 +796,10 @@
 
   function enrichJob(job) {
     if (!job) return job;
+    // LinkedIn's open card names its own job, whichever layer read the text.
+    const card = job.source === 'manual' ? null : linkedInTopCard();
+    if (card && card.role) job.role = card.role;
+    if (card && card.company) job.company = card.company;
     const anchor = titleElement(job.role);
     if (!job.company) {
       let fromLink = '';
@@ -2780,7 +2841,9 @@
     // written for it. A copy: the cached context is shared across pages.
     // A manual fill answers the required questions left from the resume, for
     // review; auto-apply's loop makes that same pass itself, once per step.
-    const runCtx = Object.assign({}, ctx, jobContext(), { resumePass: !isAuto });
+    // `opts.agent`: the apply agent is driving, and a required Terms box stands
+    // between it and the next page (plan.js ticks those, never a marketing box).
+    const runCtx = Object.assign({}, ctx, jobContext(), { resumePass: !isAuto, agentRun: !!(opts && opts.agent) });
 
     let result;
     try {
@@ -2965,14 +3028,14 @@
         if (fillFirst || (unfilledFieldsShown() && auto.stepFills < 2)) {
           // A step with nothing to fill (only Add buttons, or the Review page)
           // is checked and moved past as it is.
-          let result = hasForm() ? await runAutofill({ auto: true }) : { decisions: [], counts: {} };
+          let result = hasForm() ? await runAutofill({ auto: true, agent: agentDriven }) : { decisions: [], counts: {} };
           // A page just changed can read as no form for a moment: Barclays
           // paused here on Application Questions, and "Autofill this page" then
           // filled it (Nov 2026). Looked for again before anything pauses.
           for (let again = 0; result.error === 'no_form' && again < AUTO_NO_FORM_RETRIES && !auto.stop; again++) {
             globalStatus.textContent = '';
             await waitForStepForm();
-            result = await runAutofill({ auto: true });
+            result = await runAutofill({ auto: true, agent: agentDriven });
           }
           auto.result = result;
           auto.stepFills++;
@@ -3427,6 +3490,36 @@
     return sendMessage({ type: 'AGENT_STOP' });
   }
 
+  /** The LinkedIn posting a URL shows: ?currentJobId= on a list, /jobs/view/<id> alone. */
+  function linkedInPostingId(url) {
+    try {
+      const u = new URL(url, location.href);
+      return u.searchParams.get('currentJobId') || (u.pathname.match(/^\/jobs\/view\/(\d+)/) || [])[1] || '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  /**
+   * Picking another job on the LinkedIn page a run started from ends that run,
+   * so the new job's own view — with its Start Application — takes the panel.
+   * Kept, the run's card held the panel and Continue resumed the old job: a
+   * switch from an Easy Apply posting to an off-site one still said Easy Apply.
+   * A run that has moved on to the company's site is in another tab and untouched.
+   */
+  async function leaveRunForOtherJob() {
+    if (!agentView || !AGENT_OWNING.includes(agentView.status)) return false;
+    if (!/(^|\.)linkedin\.com$/i.test(location.hostname)) return false;
+    const started = linkedInPostingId((agentView.job && agentView.job.url) || '');
+    const now = linkedInPostingId(location.href);
+    if (!started || !now || started === now) return false;
+    agentStopRequested = true;
+    try { await sendMessage({ type: 'AGENT_DROP' }); } catch (_) { /* the worker is gone: nothing to end */ }
+    agentView = null;
+    if (currentView === 'agent') currentView = '';
+    return true;
+  }
+
   function agentJob() {
     const ctx = jobContext();
     return { role: ctx.jobTitle, company: ctx.jobCompany, jd: ctx.jdExcerpt, url: location.href };
@@ -3527,7 +3620,7 @@
         return;
       }
       agentDriven = false;
-      const result = await runAutofill({ auto: true, frame: formId === 'frame' });
+      const result = await runAutofill({ auto: true, agent: true, frame: formId === 'frame' });
       if (agentStopRequested) return;
       if (result.error) {
         if (result.error === 'no_form' || result.error === 'no_fields') {
@@ -3611,7 +3704,10 @@
         if (!applyForm) await checkFrameForm();
         return { snapshot: agentSnapshot() };
       case 'AGENT_CLICK':
-        return AF.agent.click(msg.id, { oracle: isOracleFlow() && !oraclePreApplication() });
+        return AF.agent.click(msg.id, {
+          oracle: isOracleFlow() && !oraclePreApplication(),
+          finishForm: String(msg.finishForm || ''),
+        });
       case 'AGENT_FILL':
         if (agentFilling || applyBusy) return { started: false, error: 'A fill is already running on this page.' };
         agentStopRequested = false;
@@ -3988,6 +4084,7 @@
         return;
       }
       if (!looksLikeJobPage()) return;   // e.g. LinkedIn nav'd back to a list with no job picked — nothing to (re-)detect
+      await leaveRunForOtherJob();
       if (sessionReady) renderJobFromPage();
       else refreshFull();
     }, 1200);

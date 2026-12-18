@@ -89,7 +89,7 @@ function fakePage(states, reactions) {
       if (msg.type === 'AGENT_SNAPSHOT') return { snapshot: states[at] };
       if (msg.type === 'AGENT_RENDER') { page.lastView = msg.run; return { ok: true }; }
       if (msg.type === 'AGENT_CLICK') {
-        const react = reactions.click && reactions.click(msg.id, at);
+        const react = reactions.click && reactions.click(msg.id, at, msg);
         if (react && react.next != null) at = react.next;
         return (react && react.result) || { ok: true, label: msg.id };
       }
@@ -181,23 +181,30 @@ test('LinkedIn → company tab → the model finds Apply, fills only the applica
   eq(pages[2].lastView.status, 'done');
 });
 
-test('a password page pauses; Continue on that same page goes on to the model', async () => {
-  const LOGIN = snap({ url: 'https://acme.wd5.myworkdayjobs.com/login', flags: { password: true, signIn: true },
-    elements: [{ id: 'e1', text: 'Sign In' }, { id: 'e2', text: 'Create Account' }] });
+test('a sign-in page goes to the model; its Sign In waits for the password, then Continue clicks it', async () => {
+  const FORM = { id: 'f1', heading: 'Sign in', fieldCount: 2, hasEmail: true, hasPassword: true, passwordEmpty: true };
+  const els = [{ id: 'e1', tag: 'button', text: 'Sign In', form: 'f1' }, { id: 'e2', tag: 'a', text: 'Create Account' }];
+  const EMPTY = snap({ url: 'https://careers.acme.com/login', flags: { password: true, signIn: true },
+    forms: [FORM], elements: els });
+  const TYPED = snap({ url: 'https://careers.acme.com/login', flags: { password: true, signIn: true },
+    forms: [Object.assign({}, FORM, { passwordEmpty: false })], elements: els });
+  const AFTER = snap({ url: 'https://careers.acme.com/jobs/1', elements: [{ id: 'e1', text: 'Apply now', apply: true }] });
+  const signIn = { page: 'sign_in', forms: { f1: 'sign_in' }, action: 'click', id: 'e1', confidence: 'high', reason: 'Sign in.' };
   const pages = {};
-  const env = fakeChrome(pages, [{ action: 'wait_for_user', reason: 'Sign in first.' }]);
+  const env = fakeChrome(pages, [signIn, signIn, { page: 'job_posting', action: 'wait_for_user', reason: 'Stop here.' }]);
   const agent = loadBundle(env);
-  pages[5] = fakePage([LOGIN], {});
+  pages[5] = fakePage([EMPTY, TYPED, AFTER], { click: id => (id === 'e1' ? { next: 2 } : null) });
 
   await agent.handleMessage({ type: 'AGENT_START', job: {} }, { tab: { id: 5 } });
   await waitFor(() => env.store['tcv_agent:5'].status === 'paused', 8000, 'pause');
-  ok(/Sign in or create your account/.test(env.store['tcv_agent:5'].message));
-  eq(env.sent.filter(([, type]) => type === 'AGENT_CLICK').length, 0, 'nothing clicked on a sign-in page');
+  eq(env.store['tcv_agent:5'].message, 'Sign in on this page, then press Continue.');
+  eq(env.calls, 1, 'the model judged the page');
+  eq(env.sent.filter(([, type]) => type === 'AGENT_CLICK').length, 0, 'nothing sent with no password');
 
+  pages[5].go(1);   // the person typed it
   await agent.handleMessage({ type: 'AGENT_CONTINUE' }, { tab: { id: 5 } });
-  // Past the gate now, so the model is asked; it says the person must act.
-  await waitFor(() => env.store['tcv_agent:5'].status === 'paused'
-                      && env.store['tcv_agent:5'].message === 'Sign in first.', 8000, 'model pause');
+  await waitFor(() => env.store['tcv_agent:5'].message === 'Stop here.', 10000, 'past the sign-in');
+  eq(env.sent.filter(([, type, id]) => type === 'AGENT_CLICK' && id === 'e1').length, 1, 'Sign In pressed once');
 });
 
 test('Submit before any application was filled asks the person; after a fill it is done — nothing clicked', async () => {
@@ -288,14 +295,14 @@ test('a page that stays blank pauses without the model, and carries on by itself
 });
 
 test('other pauses still wait for the person when the page reloads', async () => {
-  const LOGIN = snap({ url: 'https://acme.com/login', flags: { password: true },
-    elements: [{ id: 'e1', text: 'Sign In' }] });
+  const LOGIN = snap({ url: 'https://acme.com/login', flags: { codeInput: true },
+    elements: [{ id: 'e1', text: 'Verify' }] });
   const pages = {};
   const env = fakeChrome(pages, []);
   const agent = loadBundle(env);
   pages[17] = fakePage([LOGIN], {});
   await agent.handleMessage({ type: 'AGENT_START', job: {} }, { tab: { id: 17 } });
-  await waitFor(() => env.store['tcv_agent:17'].status === 'paused', 8000, 'the sign-in pause');
+  await waitFor(() => env.store['tcv_agent:17'].status === 'paused', 8000, 'the code pause');
   await env.chrome.tabs.onUpdated.fire(17, { status: 'complete' });
   await new Promise(r => setTimeout(r, 2000));
   eq(env.store['tcv_agent:17'].status, 'paused');
@@ -335,6 +342,119 @@ test('closing the tab drops the run', async () => {
   await waitFor(() => env.store['tcv_agent:11'].status === 'paused', 8000, 'easy apply pause');
   await env.chrome.tabs.onRemoved.fire(11);
   await waitFor(() => !env.store['tcv_agent:11'], 2000, 'drop');
+});
+
+test('picking another LinkedIn job drops the paused run quietly, and a fresh Start runs the new job', async () => {
+  const VASTIKA = 'https://www.linkedin.com/jobs/search-results/?currentJobId=111&keywords=ml';
+  const pages = {};
+  const env = fakeChrome(pages, []);
+  const agent = loadBundle(env);
+  pages[21] = fakePage([snap({ url: VASTIKA, flags: { easyApplyOnly: true } })], {});
+  const started = await agent.handleMessage({ type: 'AGENT_START', job: { role: 'ML Engineer', company: 'Vastika Inc', url: VASTIKA } },
+                                            { tab: { id: 21 } });
+  eq(started.data.job.url, VASTIKA, 'the page can tell which posting the run belongs to');
+  await waitFor(() => env.store['tcv_agent:21'].status === 'paused', 8000, 'easy apply pause');
+
+  const renders = env.sent.filter(([t, type]) => t === 21 && type === 'AGENT_RENDER').length;
+  const res = await agent.handleMessage({ type: 'AGENT_DROP' }, { tab: { id: 21 } });
+  eq(res.data, null);
+  eq(env.store['tcv_agent:21'], undefined, 'the run is gone');
+  eq(env.sent.filter(([t, type]) => t === 21 && type === 'AGENT_RENDER').length, renders, 'no "Stopped" card drawn over the new job');
+  eq((await agent.handleMessage({ type: 'AGENT_STATUS' }, { tab: { id: 21 } })).data, null);
+
+  const GOLDEN = 'https://www.linkedin.com/jobs/search-results/?currentJobId=222&keywords=ml';
+  pages[21] = fakePage([snap({ url: GOLDEN, elements: [{ id: 'e1', text: 'Apply', apply: true, region: 'main' }] })], {});
+  const fresh = await agent.handleMessage({ type: 'AGENT_START', job: { role: 'AI Engineer', company: 'GoldenSource', url: GOLDEN },
+                                            clicked: { url: 'https://www.thegoldensource.com/company/careers/' } },
+                                          { tab: { id: 21 } });
+  eq(fresh.data.job.company, 'GoldenSource');
+  ok(!fresh.data.steps.some(s => /Vastika|Easy Apply/.test(s.label)), 'none of the old job\'s steps');
+  await agent.handleMessage({ type: 'AGENT_STOP' }, { tab: { id: 21 } });
+});
+
+// ── sign-up → profile → application, with no help but the password ─────────
+
+test('a job board: sign up (password typed by the person), finish the profile, fill the application, stop at its Submit', async () => {
+  const NEWS = { id: 'f2', region: 'footer', heading: 'Get job alerts', fieldCount: 1, hasEmail: true };
+  const SIGNUP_FORM = { id: 'f1', heading: 'Create your account', fieldCount: 4, hasEmail: true,
+                        hasPassword: true, passwordEmpty: true };
+  const signupEls = [{ id: 'e1', tag: 'button', text: 'Create account', form: 'f1' },
+                     { id: 'e2', tag: 'button', text: 'Subscribe', form: 'f2' }];
+  const SIGNUP = snap({ url: 'https://jobs.board.example/signup', flags: { password: true, signIn: true },
+    forms: [SIGNUP_FORM, NEWS], elements: signupEls });
+  const SIGNUP_TYPED = snap({ url: 'https://jobs.board.example/signup', flags: { password: true, signIn: true },
+    forms: [Object.assign({}, SIGNUP_FORM, { passwordEmpty: false }), NEWS], elements: signupEls });
+  const PROFILE = snap({ url: 'https://jobs.board.example/onboarding/jobseeker',
+    form: { present: true, fieldCount: 9, ats: 'generic', certain: false },
+    forms: [{ id: 'f1', heading: 'Complete your profile', fieldCount: 9 }, NEWS],
+    elements: [{ id: 'e1', tag: 'button', text: 'Finish', form: 'f1', forbidden: 'submit' },
+               { id: 'e2', tag: 'button', text: 'Subscribe', form: 'f2' }] });
+  const APPLICATION = snap({ url: 'https://jobs.board.example/jobs/42/apply',
+    form: { present: true, fieldCount: 6, ats: 'generic', certain: false },
+    forms: [{ id: 'f1', heading: 'Apply for AI Engineer', fieldCount: 6 }],
+    elements: [{ id: 'e1', tag: 'button', text: 'Submit application', form: 'f1', forbidden: 'submit' }] });
+
+  const pages = {};
+  const answers = [
+    { page: 'sign_in', forms: { f1: 'account', f2: 'job_alert' }, action: 'fill_form', form: 'f1', confidence: 'high' },
+    { page: 'sign_in', forms: { f1: 'account', f2: 'job_alert' }, action: 'click', id: 'e1', confidence: 'high' },
+    { page: 'sign_in', forms: { f1: 'account', f2: 'job_alert' }, action: 'click', id: 'e1', confidence: 'high' },
+    { page: 'other', forms: { f1: 'profile', f2: 'job_alert' }, action: 'fill_form', form: 'f1', confidence: 'high' },
+    // A profile filled is not an application: "done" here must not end the run.
+    { page: 'other', forms: { f1: 'profile', f2: 'job_alert' }, action: 'done', confidence: 'high' },
+  ];
+  const env = fakeChrome(pages, answers);
+  const agent = loadBundle(env);
+  const fills = [];
+  const finishes = [];
+  const done = (filled) => agent.handleMessage({ type: 'AGENT_EVENT', kind: 'fill_done', filled }, { tab: { id: 30 } });
+  pages[30] = fakePage([SIGNUP, SIGNUP_TYPED, PROFILE, APPLICATION], {
+    fill: at => { fills.push(at); done(at === 0 ? 3 : 8); },
+    click: (id, at, msg) => {
+      if (at === 1 && id === 'e1') return { next: 2 };
+      if (at === 2 && id === 'e1') { finishes.push(msg.finishForm); return { next: 3 }; }
+      return null;
+    },
+  });
+
+  await agent.handleMessage({ type: 'AGENT_START', job: { role: 'AI Engineer' } }, { tab: { id: 30 } });
+  // 1. The sign-up is filled (not the job-alert box), 2. its send waits for the password.
+  await waitFor(() => env.store['tcv_agent:30'].status === 'paused', 10000, 'the password pause');
+  const r1 = env.store['tcv_agent:30'];
+  ok(/Type a password for your new account/.test(r1.message), r1.message);
+  deepEq(fills, [0]);
+  eq(r1.filledPages, 0, 'a sign-up is not the application');
+  eq(r1.profilePages, 1);
+  ok(r1.steps.some(s => s.label.startsWith('Filled the sign-up form')));
+  eq(env.sent.filter(([, type]) => type === 'AGENT_CLICK').length, 0);
+
+  // 3. The person types the password and presses Continue: Create account is pressed.
+  pages[30].go(1);
+  await agent.handleMessage({ type: 'AGENT_CONTINUE' }, { tab: { id: 30 } });
+  // 4. The profile is filled, and "done" there is refused (nothing applied for yet).
+  await waitFor(() => env.store['tcv_agent:30'].status === 'paused', 12000, 'the profile-only pause');
+  const r2 = env.store['tcv_agent:30'];
+  ok(/hasn’t filled one yet/.test(r2.message), r2.message);
+  deepEq(fills, [0, 2]);
+  eq(r2.profilePages, 2);
+  eq(r2.filledPages, 0);
+
+  // 5. Continue: the profile's Finish is pressed as a finish of its own form.
+  answers.push(
+    { page: 'other', forms: { f1: 'profile', f2: 'job_alert' }, action: 'click', id: 'e1', confidence: 'high' },
+    { page: 'application_form', forms: { f1: 'application' }, action: 'fill_form', form: 'f1', confidence: 'high' },
+    { page: 'application_form', forms: { f1: 'application' }, action: 'click', id: 'e1', confidence: 'high' },
+  );
+  await agent.handleMessage({ type: 'AGENT_CONTINUE' }, { tab: { id: 30 } });
+  await waitFor(() => ['done', 'paused'].includes(env.store['tcv_agent:30'].status)
+                      && env.store['tcv_agent:30'].message !== r2.message, 15000, 'the end');
+  const r3 = env.store['tcv_agent:30'];
+  eq(r3.status, 'done', r3.message);
+  deepEq(finishes, ['f1'], 'Finish carried its form');
+  deepEq(fills, [0, 2, 3], 'the application filled; the job-alert box never');
+  eq(r3.filledPages, 1);
+  eq(env.sent.filter(([, type]) => type === 'AGENT_CLICK').length, 2,
+    'Create account and Finish pressed; the application\'s Submit never');
 });
 
 await run('agent background');

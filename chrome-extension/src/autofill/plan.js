@@ -510,6 +510,15 @@ export function decide(rows, ctx, server, state) {
         return done(d, FILL, value, 'profile', 0.95, "you allowed agreeing to employers' terms");
       }
     }
+    // The apply agent creating an account or profile: a REQUIRED Terms /
+    // Privacy box is the only way to the next page, so it is ticked. Never a
+    // marketing box (looksLikeTermsAgreement excludes those), and never a
+    // statement that the answers are true: that one is the person's to sign.
+    if (ctx && ctx.agentRun && row.kind === 'checkbox' && row.required
+        && looksLikeTermsAgreement(row.label) && !ATTESTS_RE.test(String(row.label || ''))) {
+      const value = coerce('yes', row);
+      if (value !== null) return done(d, FILL, value, 'profile', 0.9, 'required to continue — ticked by the agent');
+    }
 
     // "Are you at least 18 years of age?" — every applicant is an adult, so
     // this has one answer everywhere and never needs a model (which marked it
@@ -678,6 +687,8 @@ export function looksLikeConsent(label) {
 // "I have read and consent to the above" is Citi's Terms checkbox (Oct 2026):
 // none of the other phrasings, so the profile's permission never reached it.
 const TERMS_RE = /\bterms\b|\bprivacy (policy|notice|statement)\b|\bi agree\b|\bagree to\b|\bi accept\b|\baccept (the|our|these)\b|\backnowledge\b|\bi certify\b|\bcertify that\b|\battest\b|\bi have read\b|\bread and (understood|understand|agree|accept|consent)\b|\bconsent to the (above|terms|foregoing|following)\b/i;
+// "I certify the information above is true": a signature, not a site's terms.
+const ATTESTS_RE = /certif|attest|\btrue\b|\baccura|\bcorrect\b|\bcomplete and\b|\bfalsif|\bmisrepresent/i;
 const OPT_IN_RE = /\bmarketing\b|\bpromotional\b|\bnewsletter\b|\bsubscribe\b|\btext messages?\b|\bsms\b|\bwhatsapp\b|\bupdates about\b|\btalent (pool|community|network)\b|\bfuture (roles|openings|opportunities)\b|\bjob alerts?\b|\bcontact me\b|\bkeep me\b|\bnotify me\b/i;
 
 const ADULT_RE = /\b(at least|over|above|older than|minimum age of|aged?)\s*(the age of\s*)?(18|eighteen|16|sixteen)\b|\b(18|eighteen|16|sixteen)\s*(years?\s*(of age|old)?|\+)?\s*(or|and)\s*(older|over|above)\b|\b(18|eighteen)\s*\+|\blegal (working )?age\b|\bage of majority\b/i;

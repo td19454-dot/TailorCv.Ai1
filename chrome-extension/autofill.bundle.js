@@ -3918,6 +3918,10 @@ Zimbabwe|Zimbabwean
           return done(d, FILL, value, "profile", 0.95, "you allowed agreeing to employers' terms");
         }
       }
+      if (ctx && ctx.agentRun && row.kind === "checkbox" && row.required && looksLikeTermsAgreement(row.label) && !ATTESTS_RE.test(String(row.label || ""))) {
+        const value = coerce("yes", row);
+        if (value !== null) return done(d, FILL, value, "profile", 0.9, "required to continue \u2014 ticked by the agent");
+      }
       const ageAnswer = adultAgeAnswer(row.label);
       if (ageAnswer) {
         const value = coerce(ageAnswer, row);
@@ -4028,6 +4032,7 @@ Zimbabwe|Zimbabwean
     return CONSENT_RE.test(String(label == null ? "" : label));
   }
   var TERMS_RE = /\bterms\b|\bprivacy (policy|notice|statement)\b|\bi agree\b|\bagree to\b|\bi accept\b|\baccept (the|our|these)\b|\backnowledge\b|\bi certify\b|\bcertify that\b|\battest\b|\bi have read\b|\bread and (understood|understand|agree|accept|consent)\b|\bconsent to the (above|terms|foregoing|following)\b/i;
+  var ATTESTS_RE = /certif|attest|\btrue\b|\baccura|\bcorrect\b|\bcomplete and\b|\bfalsif|\bmisrepresent/i;
   var OPT_IN_RE = /\bmarketing\b|\bpromotional\b|\bnewsletter\b|\bsubscribe\b|\btext messages?\b|\bsms\b|\bwhatsapp\b|\bupdates about\b|\btalent (pool|community|network)\b|\bfuture (roles|openings|opportunities)\b|\bjob alerts?\b|\bcontact me\b|\bkeep me\b|\bnotify me\b/i;
   var ADULT_RE = /\b(at least|over|above|older than|minimum age of|aged?)\s*(the age of\s*)?(18|eighteen|16|sixteen)\b|\b(18|eighteen|16|sixteen)\s*(years?\s*(of age|old)?|\+)?\s*(or|and)\s*(older|over|above)\b|\b(18|eighteen)\s*\+|\blegal (working )?age\b|\bage of majority\b/i;
   var MINOR_RE = /\b(under|younger than|below)\s*(the age of\s*)?(18|eighteen|16|sixteen)\b/i;
@@ -9722,6 +9727,16 @@ ${lists.join("\n")}` : "");
   function visibleInputs(doc, sel) {
     return [...doc.querySelectorAll(sel)].filter((el) => !el.closest(OWN_UI4) && isNodeVisible(el));
   }
+  function passwordEmpty(el) {
+    if (el.value) return false;
+    for (const sel of [":autofill", ":-webkit-autofill"]) {
+      try {
+        if (el.matches(sel)) return false;
+      } catch (_) {
+      }
+    }
+    return true;
+  }
   var CODE_PAGE_MAX_INPUTS = 8;
   var CODE_PAGE_WORDS = 'h1, h2, h3, h4, p, label, legend, [role="heading"]';
   function hasCodeInput(doc) {
@@ -9853,6 +9868,8 @@ ${lists.join("\n")}` : "");
         hasFile: has('input[type="file"]'),
         hasEmail: g.fields.some((el) => /email/i.test(`${el.type} ${el.name} ${el.getAttribute("autocomplete") || ""}`)),
         hasPassword: has('input[type="password"]'),
+        // The person types passwords: a click that sends this form waits for one.
+        passwordEmpty: [...g.container.querySelectorAll('input[type="password"]')].some((el) => isNodeVisible(el) && passwordEmpty(el)),
         pipeline: g.pipeline
       };
     });
@@ -9936,53 +9953,14 @@ ${lists.join("\n")}` : "");
     return el && el.isConnected ? el : null;
   }
 
-  // src/agent/act.js
-  function pressLike(el) {
-    const view = el.ownerDocument && el.ownerDocument.defaultView || globalThis.window || null;
-    for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup"]) {
-      try {
-        el.dispatchEvent(new view.MouseEvent(type, { bubbles: true, cancelable: true, view }));
-      } catch (e) {
-      }
-    }
-    el.click();
-  }
-  function click(id, opts) {
-    const el = resolve(id);
-    if (!el) return { ok: false, error: "stale" };
-    const label = controlName(el).slice(0, 80);
-    const refused = isForbiddenClick(el);
-    if (refused) return { ok: false, refused, label };
-    if (el.disabled || el.getAttribute("aria-disabled") === "true") return { ok: false, error: "disabled", label };
-    const doc = el.ownerDocument || globalThis.document;
-    const loc = doc.defaultView && doc.defaultView.location || globalThis.location;
-    const a = el.tagName === "A" ? el : null;
-    const raw = a && a.getAttribute("href");
-    if (raw && !raw.startsWith("#") && !/^javascript:/i.test(raw)) {
-      const url = unwrapRedirect(raw, loc.href);
-      try {
-        if (url && new URL(url).host !== loc.host && /^https?:$/i.test(new URL(url).protocol)) {
-          return { ok: true, label, href: url };
-        }
-      } catch (_) {
-      }
-    }
-    try {
-      el.scrollIntoView({ block: "center" });
-    } catch (e) {
-    }
-    if (opts && opts.oracle) press(el);
-    else pressLike(el);
-    return { ok: true, label };
-  }
-
   // src/agent/policy.js
   var MAX_STEPS = 30;
   var MAX_RUN_MS = 20 * 60 * 1e3;
   var MSG = {
     done: "Reached the review page. Check everything, then click Submit yourself.",
     easyApply: "This job uses LinkedIn Easy Apply. The agent only handles applications on the company\u2019s own site \u2014 fill this one on LinkedIn.",
-    password: "Sign in or create your account on this page, then press Continue.",
+    typePassword: "Type a password for your new account (in both boxes if asked), then press Continue \u2014 the agent creates the account.",
+    signIn: "Sign in on this page, then press Continue.",
     code: "Enter the verification code you were sent, then press Continue.",
     steps: `Stopped after ${MAX_STEPS} steps \u2014 check where the application is, then press Continue.`,
     time: "This application has been running for 20 minutes \u2014 check where it is, then press Continue.",
@@ -10005,6 +9983,64 @@ ${lists.join("\n")}` : "");
   function fingerprint(snap) {
     const els = (snap && snap.elements || []).slice(0, 15).map((e) => e.text || e.aria).join("/");
     return hash(`${urlNoHash(snap && snap.url)}|${snap && snap.step || ""}|${els}`);
+  }
+  var APPLICATION_WORDS = /\b(application|apply)\b/i;
+
+  // src/agent/act.js
+  function pressLike(el) {
+    const view = el.ownerDocument && el.ownerDocument.defaultView || globalThis.window || null;
+    for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup"]) {
+      try {
+        el.dispatchEvent(new view.MouseEvent(type, { bubbles: true, cancelable: true, view }));
+      } catch (e) {
+      }
+    }
+    el.click();
+  }
+  function finishAllowedHere(el, finishForm) {
+    if (!finishForm) return false;
+    const root = formRoot(finishForm);
+    if (!root || !root.contains(el)) return false;
+    for (const sel of SUBMIT_SELECTORS) {
+      try {
+        if (el.matches(sel) || el.closest(sel)) return false;
+      } catch (_) {
+      }
+    }
+    if (APPLICATION_WORDS.test(`${controlName(el)} ${el.getAttribute("aria-label") || ""}`)) return false;
+    const doc = el.ownerDocument || globalThis.document;
+    const loc = doc.defaultView && doc.defaultView.location || globalThis.location;
+    return detectAts(loc.href) === "generic";
+  }
+  function click(id, opts) {
+    const el = resolve(id);
+    if (!el) return { ok: false, error: "stale" };
+    const label = controlName(el).slice(0, 80);
+    const refused = isForbiddenClick(el);
+    if (refused && !(refused === "submit" && finishAllowedHere(el, opts && opts.finishForm))) {
+      return { ok: false, refused, label };
+    }
+    if (el.disabled || el.getAttribute("aria-disabled") === "true") return { ok: false, error: "disabled", label };
+    const doc = el.ownerDocument || globalThis.document;
+    const loc = doc.defaultView && doc.defaultView.location || globalThis.location;
+    const a = el.tagName === "A" ? el : null;
+    const raw = a && a.getAttribute("href");
+    if (raw && !raw.startsWith("#") && !/^javascript:/i.test(raw)) {
+      const url = unwrapRedirect(raw, loc.href);
+      try {
+        if (url && new URL(url).host !== loc.host && /^https?:$/i.test(new URL(url).protocol)) {
+          return { ok: true, label, href: url };
+        }
+      } catch (_) {
+      }
+    }
+    try {
+      el.scrollIntoView({ block: "center" });
+    } catch (e) {
+    }
+    if (opts && opts.oracle) press(el);
+    else pressLike(el);
+    return { ok: true, label };
   }
 
   // src/autofill.js
