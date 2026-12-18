@@ -7,8 +7,10 @@
 
 import { press } from '../autofill/tiles.js';
 import { controlName, unwrapRedirect } from './apply.js';
-import { isForbiddenClick } from './guard.js';
-import { resolve } from './snapshot.js';
+import { detectAts } from '../autofill/discover.js';
+import { SUBMIT_SELECTORS, isForbiddenClick } from './guard.js';
+import { APPLICATION_WORDS } from './policy.js';
+import { formRoot, resolve } from './snapshot.js';
 
 /** The pointer sequence a framework listens for, then the click itself. */
 export function pressLike(el) {
@@ -32,13 +34,34 @@ export function pressLike(el) {
  *
  * `opts.oracle`: Oracle's buttons sit inside the application <form>, so they get
  * the press that cannot also submit it (tiles.js press), as content.js does.
+ *
+ * `opts.finishForm`: the model and the server agreed this submit-worded control
+ * is the last button of a sign-up or profile form (that form's id), not the
+ * application's Submit. The guard still refuses it unless, on the live page, it
+ * sits inside that form, is no ATS's own submit, names no application, and the
+ * site is no known ATS.
  */
+export function finishAllowedHere(el, finishForm) {
+  if (!finishForm) return false;
+  const root = formRoot(finishForm);
+  if (!root || !root.contains(el)) return false;
+  for (const sel of SUBMIT_SELECTORS) {
+    try { if (el.matches(sel) || el.closest(sel)) return false; } catch (_) { /* old engine */ }
+  }
+  if (APPLICATION_WORDS.test(`${controlName(el)} ${el.getAttribute('aria-label') || ''}`)) return false;
+  const doc = el.ownerDocument || globalThis.document;
+  const loc = (doc.defaultView && doc.defaultView.location) || globalThis.location;
+  return detectAts(loc.href) === 'generic';
+}
+
 export function click(id, opts) {
   const el = resolve(id);
   if (!el) return { ok: false, error: 'stale' };
   const label = controlName(el).slice(0, 80);
   const refused = isForbiddenClick(el);
-  if (refused) return { ok: false, refused, label };
+  if (refused && !(refused === 'submit' && finishAllowedHere(el, opts && opts.finishForm))) {
+    return { ok: false, refused, label };
+  }
   if (el.disabled || el.getAttribute('aria-disabled') === 'true') return { ok: false, error: 'disabled', label };
 
   const doc = el.ownerDocument || globalThis.document;

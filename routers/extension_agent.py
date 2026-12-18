@@ -13,10 +13,15 @@ closed set — click an element by id, fill one named form, wait for the user, o
 done. The answer is checked here before it goes back:
 
   * an id or form the request did not contain becomes wait_for_user;
-  * a fill is allowed only for a form the model itself called the application;
+  * a fill is allowed only for a form the model itself called the application,
+    the site's profile / onboarding, or its sign-up (never a newsletter, job
+    alert, contact or search form);
   * "done", or a control that would SUBMIT the application, ends the run only
     once an application page has been filled; before that it asks the person
     (a newsletter's "Submit" is not the review page);
+  * a profile's or sign-up's own last button ("Finish", "Submit") may be
+    pressed — only on a form the model labelled so, on a page it does not call
+    the application, off the known ATSs, and never one naming the application;
   * low confidence, or anything unparseable, becomes wait_for_user.
 
 The extension applies the same checks again (policy.js fromModel), and its guard
@@ -52,7 +57,16 @@ router = APIRouter()
 ACTIONS = {"click", "fill_form", "wait_for_user", "done"}
 PAGES = {"job_posting", "job_list", "application_form", "sign_in", "verification", "review",
          "confirmation", "error", "other"}
-PURPOSES = {"application", "newsletter", "job_alert", "search", "sign_in", "account", "other"}
+PURPOSES = {"application", "profile", "account", "sign_in", "newsletter", "job_alert", "contact",
+            "search", "other"}
+# Forms the agent may fill: the application, and what stands in front of it on
+# a job board (SourcingXpress's onboarding, a sign-up). Passwords are never
+# filled; the person types those.
+FILLABLE = {"application", "profile", "account"}
+# A profile's or sign-up's last button may be pressed on these pages only.
+FINISH_PURPOSES = {"profile", "account"}
+NOT_FINISH_PAGES = {"application_form", "review", "confirmation"}
+APPLICATION_WORDS_RE = re.compile(r"\b(application|apply)\b", re.I)
 
 # Mirrors chrome-extension/src/agent/guard.js. Kept as a second, independent
 # check: a client that claims forbidden="" about "Submit application" still
@@ -77,6 +91,20 @@ NOT_FILLED = ("This page would send an application, but the agent hasn't filled 
               "Check the page, then press Continue.")
 NOT_APPLICATION = ("The agent wasn't sure which form on this page is the application. "
                    "Fill it by hand, then press Continue.")
+
+
+def finish_allowed(el, page: str, forms: dict, payload: AgentStepRequest) -> bool:
+    """Whether a submit-worded control is a profile's or sign-up's own last
+    button, which the agent presses, rather than the application's Submit,
+    which it never does. Every condition must hold; the extension checks them
+    again on the live element (act.js)."""
+    if not el.form or forms.get(el.form) not in FINISH_PURPOSES:
+        return False
+    if page in NOT_FINISH_PAGES:
+        return False
+    if APPLICATION_WORDS_RE.search(f"{el.text} {el.aria}"):
+        return False
+    return (payload.form.ats or "generic").lower() == "generic"
 
 MAX_TEXT = 3500
 MAX_ELEMENTS = 100
@@ -144,7 +172,11 @@ def _element_line(el) -> str:
     if el.disabled:
         parts.append("DISABLED")
     verdict = element_verdict(el)
-    if verdict:
+    if verdict == "submit" and el.form and not el.disabled:
+        # Possibly a profile's or sign-up's own last button; sanitize_decision
+        # decides with the model's labels, never the label alone.
+        parts.append("FORM'S LAST BUTTON (sends its form)")
+    elif verdict:
         parts.append(f"NEVER CLICK ({verdict})")
     return " | ".join(parts)
 
@@ -152,35 +184,50 @@ def _element_line(el) -> str:
 AGENT_PROMPT = """You are the eyes and judgement of an assistant that applies to ONE job for a candidate, inside
 the candidate's own browser. Each time you see one page; you work out what it is, then choose ONE action.
 
-GOAL: get from the job posting to the application form, fill the application, move through its pages,
-and stop at its final review page. The candidate submits it themselves.
+GOAL: reach the application's final Submit with no help from the candidate. On the way, do whatever the
+site needs: open the application, create the candidate's account, fill the site's own candidate profile
+or onboarding, fill the application, and move through every page. Stop at the application's final
+review page; the candidate presses its Submit themselves. Ask the candidate only for what they alone can
+do.
 
 FIRST, UNDERSTAND THE PAGE
 - "page": what this page is — "job_posting" (one job, with a way to apply), "job_list" (several jobs),
   "application_form", "sign_in" (sign in or create an account), "verification" (email/phone code),
   "review" (the application's last step: a summary of the answers, or a page whose only way on sends
-  it), "confirmation" (already submitted), "error", or "other".
-- "forms": what EACH form in FORMS is for — "application" (this job application: name, contact,
-  resume, experience, questions about the candidate), "newsletter" (updates, talent community, stay in
-  touch), "job_alert", "search" (keywords, location, filters), "sign_in", "account" (create one),
-  or "other". Judge by the form's heading, its words, its fields and buttons, and where it sits.
-  A lone email box under "stay up to date" or in the footer is a newsletter, never the application.
-  An application is about the candidate and this job, and usually asks for more than an email.
+  it), "confirmation" (already submitted), "error", or "other" (a profile or onboarding page is "other").
+- "forms": what EACH form in FORMS is for:
+  "application" — this job's application: about the candidate and this job (contact, resume, experience,
+    questions for this role).
+  "profile" — the site's own candidate profile or onboarding, asked before it lets anyone apply
+    ("set up your profile", "tell us about yourself": contact details, experience, education, skills,
+    location). Job boards and career sites put this between Apply and the application.
+  "account" — creating an account (sign up / register): name, email, a new password, often a confirm.
+  "sign_in" — signing in to an existing account: email or username and a password, "Forgot password".
+  "newsletter" — updates, talent community, stay in touch, a lone email box under "stay up to date".
+  "job_alert" — job alerts for a search. "contact" — contact us, enquiries, feedback, "get in touch",
+    support or sales forms. "search" — keywords, location, filters. "other" — anything else.
+  Judge by the form's heading, its words, its fields and buttons, and where it sits. A lone email box
+  in a footer or under "stay up to date" is a newsletter, never the application or a profile.
 
 THEN CHOOSE ONE ACTION
 - "click": press one control, by its id from ELEMENTS.
 - "fill_form": fill one form, named in "form" by its id from FORMS. Only a form you labelled
-  "application", and only when it still needs filling (HISTORY says what was already filled).
-  Separate code fills it; you never type anything.
-- "wait_for_user": only the candidate can do what this page needs — sign in, create an account or a
-  password, verify an email or phone, enter a one-time code, solve a CAPTCHA — or you are unsure.
-  Put a short instruction for them in "reason".
+  "application", "profile" or "account", and only when it still needs filling (HISTORY says what was
+  already filled). Separate code fills it with the candidate's details; it never types a password.
+  Never fill a newsletter, job_alert, contact, search, sign_in or other form.
+- "wait_for_user": only for what the candidate alone can do — a verification code they were sent, a
+  CAPTCHA, a payment — or when you are unsure. Put a short instruction for them in "reason". A sign-up
+  or profile form is NOT a reason to wait: fill it, then press its button (the code pauses by itself
+  when a password still has to be typed).
 - "done": this is the application's final review page — you have filled the application (see
   HISTORY) and the only way on would send it.
 
 RULES
 1. Never choose a control marked NEVER CLICK, and never anything that submits, sends, finishes or
-   completes the application. When that is the only way on after the application is filled, answer "done".
+   completes the APPLICATION. When that is the only way on after the application is filled, answer
+   "done". A control marked FORM'S LAST BUTTON may be chosen only to finish a form you labelled
+   "profile" or "account" (its "Finish", "Submit", "Create account", "Save profile") — never on the
+   application.
 2. On a job posting, choose its own way in: "Apply", "Apply now", "Apply on company site", "Apply
    manually", "I'm interested" — usually the most prominent button in the main content. Avoid "Easy
    Apply", "Apply with LinkedIn / Indeed / Google", social sign-in, job alerts, newsletters, save /
@@ -252,7 +299,8 @@ def _form_line(f) -> str:
     if f.buttons:
         parts.append("buttons " + " ".join(_scrub(b, 12) for b in f.buttons))
     marks = [name for name, on in (("file upload", f.hasFile), ("email field", f.hasEmail),
-                                   ("password field", f.hasPassword)) if on]
+                                   ("password field", f.hasPassword),
+                                   ("password still empty", f.passwordEmpty)) if on]
     if marks:
         parts.append("has " + ", ".join(marks))
     return " | ".join(parts)
@@ -332,6 +380,9 @@ def sanitize_decision(raw, payload: AgentStepRequest) -> dict:
         if el is None:
             return _wait(UNSURE, page, forms)
         verdict = element_verdict(el)
+        if verdict == "submit" and not el.disabled and finish_allowed(el, page, forms, payload):
+            return {"action": "click", "id": el.id, "form": "", "page": page, "forms": forms,
+                    "reason": reason, "finish": el.form}
         if verdict in ("submit", "form_submit"):
             return end_of_run()
         if verdict or el.disabled:
@@ -342,7 +393,7 @@ def sanitize_decision(raw, payload: AgentStepRequest) -> dict:
         wanted = str(parsed.get("form") or "").strip()
         if not any(f.id == wanted for f in payload.forms):
             return _wait(reason or UNSURE, page, forms)
-        if forms.get(wanted) != "application":
+        if forms.get(wanted) not in FILLABLE:
             return _wait(NOT_APPLICATION, page, forms)
         return {"action": "fill_form", "id": "", "form": wanted, "page": page, "forms": forms, "reason": reason}
 

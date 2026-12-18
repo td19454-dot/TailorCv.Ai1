@@ -101,6 +101,19 @@ function visibleInputs(doc, sel) {
   return [...doc.querySelectorAll(sel)].filter(el => !el.closest(OWN_UI) && isNodeVisible(el));
 }
 
+/**
+ * A password box nobody has typed into yet. Chrome hides the value it fills in
+ * from page scripts until the person touches the page, so its autofill mark
+ * counts as filled: a saved password needs no pause.
+ */
+function passwordEmpty(el) {
+  if (el.value) return false;
+  for (const sel of [':autofill', ':-webkit-autofill']) {
+    try { if (el.matches(sel)) return false; } catch (_) { /* engine without it */ }
+  }
+  return true;
+}
+
 // A code page is small: a few boxes and a button, not an application.
 const CODE_PAGE_MAX_INPUTS = 8;
 const CODE_PAGE_WORDS = 'h1, h2, h3, h4, p, label, legend, [role="heading"]';
@@ -267,6 +280,9 @@ function describeForms(d, rows, pipelineRoot) {
       hasFile: has('input[type="file"]'),
       hasEmail: g.fields.some(el => /email/i.test(`${el.type} ${el.name} ${el.getAttribute('autocomplete') || ''}`)),
       hasPassword: has('input[type="password"]'),
+      // The person types passwords: a click that sends this form waits for one.
+      passwordEmpty: [...g.container.querySelectorAll('input[type="password"]')]
+        .some(el => isNodeVisible(el) && passwordEmpty(el)),
       pipeline: g.pipeline,
     };
   });

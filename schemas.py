@@ -222,6 +222,7 @@ class AgentFormGroup(BaseModel):
     hasFile: bool = False
     hasEmail: bool = False
     hasPassword: bool = False
+    passwordEmpty: bool = False
     framed: bool = False
     pipeline: bool = False
 

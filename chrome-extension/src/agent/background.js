@@ -266,6 +266,13 @@ async function advance(tabId) {
   }
 }
 
+const FILLING = {
+  application: 'Filling the application form',
+  profile: 'Filling the profile',
+  account: 'Filling the sign-up form',
+};
+const FILLED = { application: 'Filled this page', profile: 'Filled the profile', account: 'Filled the sign-up form' };
+
 async function execute(run, snap, move) {
   const now = Date.now();
   if (move.type === 'pause') { await pauseRun(run, move.message); return; }
@@ -275,8 +282,10 @@ async function execute(run, snap, move) {
     run.stepCount += 1;
     run.filled[move.key] = (run.filled[move.key] || 0) + 1;
     run.status = 'filling';
+    run.fillPurpose = move.purpose || 'application';
     run.pending = { kind: 'fill', key: move.key, at: now };
-    P.record(run, 'fill', move.label ? `Filling “${move.label}”` : 'Filling the application form', move.reason || '', now);
+    P.record(run, 'fill', move.label ? `Filling “${move.label}”` : FILLING[run.fillPurpose] || FILLING.application,
+      move.reason || '', now);
     await save(run);
     await render(run);
     let res = null;
@@ -293,7 +302,9 @@ async function execute(run, snap, move) {
     const fp = P.fingerprint(snap);
     run.clicked[P.clickKey(fp, { text: move.label })] = 1;
     let res = null;
-    try { res = await toTab(run.tabId, { type: 'AGENT_CLICK', id: move.id }); } catch (_) { res = null; }
+    try {
+      res = await toTab(run.tabId, { type: 'AGENT_CLICK', id: move.id, finishForm: move.finishForm || '' });
+    } catch (_) { res = null; }
     if (!res || !res.ok) {
       if (res && (res.refused === 'submit' || res.refused === 'form_submit')) {
         const end = P.reachedEnd(run);
@@ -343,6 +354,7 @@ function formForServer(f) {
     fields: (f.fields || []).slice(0, 12).map(x => ({ label: x.label || '', type: x.type || '', required: !!x.required })),
     fieldCount: f.fieldCount || 0, buttons: (f.buttons || []).slice(0, 6),
     hasFile: !!f.hasFile, hasEmail: !!f.hasEmail, hasPassword: !!f.hasPassword,
+    passwordEmpty: !!f.passwordEmpty,
     framed: !!f.framed, pipeline: !!f.pipeline,
   };
 }
@@ -426,6 +438,16 @@ async function handleMessage(msg, sender) {
     return { data: P.publicView(run) };
   }
 
+  if (msg.type === 'AGENT_DROP') {
+    // The person picked another job on the page the run started from: that
+    // run is over, and the new job's own Start takes it from here. Dropped
+    // without a word, so the panel shows that job rather than a "Stopped" card.
+    clearTimeout(timers.get(tabId));
+    timers.delete(tabId);
+    await drop(tabId);
+    return { data: null };
+  }
+
   const run = await load(tabId);
 
   if (msg.type === 'AGENT_STATUS') return { data: P.publicView(run) };
@@ -469,8 +491,15 @@ async function handleMessage(msg, sender) {
       run.pending = null;
       run.pauseSource = '';
       const n = Number(msg.filled) || 0;
-      if (!msg.noForm) run.filledPages = (run.filledPages || 0) + 1;
-      P.record(run, 'filled', `Filled this page${n ? ` (${n} field${n === 1 ? '' : 's'})` : ''}`, '', now);
+      // Only an application counts towards "done": a sign-up or profile filled
+      // on the way is not the application's review page.
+      const purpose = run.fillPurpose || 'application';
+      if (!msg.noForm) {
+        if (purpose === 'application') run.filledPages = (run.filledPages || 0) + 1;
+        else run.profilePages = (run.profilePages || 0) + 1;
+      }
+      run.fillPurpose = '';
+      P.record(run, 'filled', `${FILLED[purpose] || FILLED.application}${n ? ` (${n} field${n === 1 ? '' : 's'})` : ''}`, '', now);
       await save(run);
       schedule(tabId, SETTLE_MS);
     } else if (msg.kind === 'final') {

@@ -187,6 +187,79 @@ def test_the_job_is_a_hint_never_a_reason_to_wait():
     assert "Title: machine learning engineer" in tail and "Company: Visit LinkedIn" in tail, tail[:200]
 
 
+# SourcingXpress: Apply Now led to a sign-up, then an onboarding profile, before
+# the application. The agent paused on the profile ("not the job application").
+PROFILE_PAGE = dict(
+    url="https://sourcingxpress.com/onboarding/jobseeker",
+    elements=[
+        {"id": "e1", "tag": "button", "text": "Next", "form": "f1"},
+        {"id": "e2", "tag": "button", "text": "Submit", "form": "f1"},
+        {"id": "e3", "tag": "button", "text": "Submit application", "form": "f1"},
+        {"id": "e4", "tag": "button", "text": "Subscribe", "form": "f2"},
+        {"id": "e5", "tag": "button", "text": "Submit", "form": "f2"},
+    ],
+    forms=[
+        {"id": "f1", "region": "main", "heading": "Contact Details", "fieldCount": 3,
+         "fields": [{"label": "First Name", "type": "text", "required": True}]},
+        {"id": "f2", "region": "footer", "heading": "Contact us", "fieldCount": 2, "hasEmail": True},
+    ],
+    filledPages=0,
+)
+
+
+def test_profile_and_account_forms_are_filled_newsletter_contact_and_sign_in_never():
+    for purpose in ("application", "profile", "account"):
+        d = decide({"page": "other", "forms": {"f1": purpose}, "action": "fill_form", "form": "f1",
+                    "confidence": "high"}, **PROFILE_PAGE)
+        assert d["action"] == "fill_form" and d["form"] == "f1", (purpose, d)
+    for purpose in ("newsletter", "contact", "sign_in", "job_alert", "search", "other"):
+        d = decide({"page": "other", "forms": {"f2": purpose}, "action": "fill_form", "form": "f2",
+                    "confidence": "high"}, **PROFILE_PAGE)
+        assert d["action"] == "wait_for_user", (purpose, d)
+
+
+def test_a_profiles_last_button_is_pressed():
+    d = decide({"page": "other", "forms": {"f1": "profile"}, "action": "click", "id": "e2",
+                "confidence": "high"}, **PROFILE_PAGE)
+    assert d["action"] == "click" and d["id"] == "e2" and d["finish"] == "f1", d
+    d = decide({"page": "sign_in", "forms": {"f1": "account"}, "action": "click", "id": "e2",
+                "confidence": "high"}, **PROFILE_PAGE)
+    assert d["action"] == "click" and d["finish"] == "f1", d
+
+
+def test_the_applications_submit_is_never_a_finish():
+    cases = [
+        ({"page": "other", "forms": {"f1": "profile"}, "id": "e3"}, {}),                 # names the application
+        ({"page": "other", "forms": {"f1": "application"}, "id": "e2"}, {}),             # the application
+        ({"page": "application_form", "forms": {"f1": "profile"}, "id": "e2"}, {}),      # an application page
+        ({"page": "review", "forms": {"f1": "profile"}, "id": "e2"}, {}),
+        ({"page": "other", "forms": {"f1": "profile"}, "id": "e2"},
+         {"form": {"present": True, "ats": "workday"}}),                                  # a known ATS
+        ({"page": "other", "forms": {"f2": "contact"}, "id": "e5"}, {}),                 # a contact form
+        ({"page": "other", "forms": {}, "id": "e2"}, {}),                                # unlabelled
+    ]
+    for raw, over in cases:
+        d = decide(dict(raw, action="click", confidence="high"), **dict(PROFILE_PAGE, **over))
+        assert d["action"] != "click" and "finish" not in d, (raw, over, d)
+
+
+def test_a_profile_alone_never_reaches_done():
+    d = decide({"page": "review", "forms": {"f1": "profile"}, "action": "done", "confidence": "high"},
+               **PROFILE_PAGE)
+    assert d["action"] == "wait_for_user", d
+
+
+def test_prompt_names_the_new_goal_and_labels():
+    prompt = ea.build_prompt(payload(**PROFILE_PAGE))
+    assert "final Submit with no help from the candidate" in prompt
+    for word in ('"profile"', '"account"', '"contact"'):
+        assert word in prompt, word
+    line = next(l for l in prompt.splitlines() if l.startswith("e2 |"))
+    assert "FORM'S LAST BUTTON" in line and "NEVER CLICK" not in line, line
+    line = next(l for l in prompt.splitlines() if l.startswith("e3 |"))
+    assert "FORM'S LAST BUTTON" in line, line   # labelled for the model; sanitize refuses it
+
+
 def test_rate_limit():
     uid = -12345
     ea._calls.pop(uid, None)
@@ -242,6 +315,11 @@ tests = [
     test_forms_are_described_inside_their_own_fence,
     test_prompt_marks_forbidden_controls,
     test_the_job_is_a_hint_never_a_reason_to_wait,
+    test_profile_and_account_forms_are_filled_newsletter_contact_and_sign_in_never,
+    test_a_profiles_last_button_is_pressed,
+    test_the_applications_submit_is_never_a_finish,
+    test_a_profile_alone_never_reaches_done,
+    test_prompt_names_the_new_goal_and_labels,
     test_rate_limit,
     test_no_session_is_401_before_any_model_call,
 ]

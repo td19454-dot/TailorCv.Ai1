@@ -387,15 +387,14 @@ test('policy: which control is the way in is the model\'s call, one Apply or sev
   ] }), NOW).type, 'ask_model');
 });
 
-test('policy: password and code boxes pause; Continue on that same page lets it through', () => {
+test('policy: a code box pauses (Continue on that same page lets it through); a password page asks the model', () => {
   const run = runOf();
-  const snap = snapOf({ flags: { password: true } });
-  const move = P.decide(run, snap, NOW);
-  eq(move.type, 'pause');
-  eq(move.message, P.MSG.password);
+  const snap = snapOf({ flags: { codeInput: true } });
+  eq(P.decide(run, snap, NOW).message, P.MSG.code);
   run.gateClearedFp = P.fingerprint(snap);
   eq(P.decide(run, snap, NOW).type, 'ask_model');
-  eq(P.decide(runOf(), snapOf({ flags: { codeInput: true } }), NOW).message, P.MSG.code);
+  // A sign-up is filled by the agent; only its send waits for the password.
+  eq(P.decide(runOf(), snapOf({ flags: { password: true, signIn: true } }), NOW).type, 'ask_model');
 });
 
 test('policy: Easy Apply only pauses with its own message', () => {
@@ -499,6 +498,142 @@ test('policy: the step log is bounded and the public view carries no ids or fing
   eq(view.steps.length, 12);
   deepEq(Object.keys(view).sort(), ['blockers', 'job', 'message', 'pauseSource', 'status', 'stepCount', 'steps']);
   eq(P.historyFor(run).length, 8);
+});
+
+// ── sign-up, profile, and their last buttons ───────────────────────────────
+
+const SIGNUP = { id: 'f1', heading: 'Create your account', fieldCount: 5, hasPassword: true, passwordEmpty: true };
+const PROFILE = { id: 'f1', heading: 'Complete your profile', fieldCount: 9 };
+const signupSnap = over => snapOf(Object.assign({
+  url: 'https://www.sourcingxpress.com/onboarding/jobseeker',
+  form: { present: true, ats: 'generic' },
+  forms: [SIGNUP, NEWSLETTER_FORM],
+  elements: [
+    { id: 'e1', tag: 'button', text: 'Create account', form: 'f1' },
+    { id: 'e2', tag: 'a', text: 'Already have an account? Log in', form: 'f1' },
+    { id: 'e3', tag: 'button', text: 'Subscribe', form: 'f2' },
+  ],
+}, over));
+
+test('policy: a profile or sign-up form is filled; newsletter, contact and sign-in forms never', () => {
+  const snap = snapOf({ forms: [APP_FORM, NEWSLETTER_FORM] });
+  for (const purpose of ['profile', 'account', 'application']) {
+    const move = P.fromModel(runOf(), snap, { action: 'fill_form', form: 'f1', forms: { f1: purpose } });
+    eq(move.type, 'fill', purpose);
+    eq(move.purpose, purpose);
+  }
+  for (const purpose of ['newsletter', 'contact', 'sign_in', 'job_alert', 'search', 'other']) {
+    eq(P.fromModel(runOf(), snap, { action: 'fill_form', form: 'f2', forms: { f2: purpose } }).message,
+      P.MSG.notApplication, purpose);
+  }
+});
+
+test('policy: a known ATS form is filled as the application', () => {
+  const snap = snapOf({ url: 'https://jobs.lever.co/acme/1/apply',
+    form: { present: true, fieldCount: 8, ats: 'lever', certain: true }, forms: [APP_FORM] });
+  eq(P.decide(runOf(), snap, NOW).purpose, 'application');
+});
+
+test('policy: creating an account waits for the password; once typed (or saved by Chrome) it is clicked', () => {
+  const labels = { page: 'sign_in', forms: { f1: 'account', f2: 'newsletter' } };
+  const waits = P.fromModel(runOf(), signupSnap(), Object.assign({ action: 'click', id: 'e1' }, labels));
+  eq(waits.type, 'pause');
+  eq(waits.message, P.MSG.typePassword);
+  // A link inside the form (to the log-in page) sends nothing: no wait.
+  eq(P.fromModel(runOf(), signupSnap(), Object.assign({ action: 'click', id: 'e2' }, labels)).type, 'click');
+  const typed = signupSnap({ forms: [Object.assign({}, SIGNUP, { passwordEmpty: false }), NEWSLETTER_FORM] });
+  eq(P.fromModel(runOf(), typed, Object.assign({ action: 'click', id: 'e1' }, labels)).type, 'click');
+  const signIn = P.fromModel(runOf(), signupSnap(), { action: 'click', id: 'e1', page: 'sign_in', forms: { f1: 'sign_in' } });
+  eq(signIn.message, P.MSG.signIn);
+  // A profile form's button never waits for a password.
+  eq(P.fromModel(runOf(), signupSnap(), { action: 'click', id: 'e1', page: 'other', forms: { f1: 'profile' } }).type, 'click');
+});
+
+const finishSnap = (text, over) => snapOf(Object.assign({
+  url: 'https://www.sourcingxpress.com/onboarding/jobseeker',
+  form: { present: true, ats: 'generic' },
+  forms: [PROFILE],
+  elements: [{ id: 'e1', tag: 'button', text, form: 'f1', forbidden: 'submit' }],
+}, over));
+
+test('policy: a profile\'s last button (Finish, Submit) is pressed, carrying its form', () => {
+  for (const text of ['Finish', 'Submit', 'Complete']) {
+    const move = P.fromModel(runOf(), finishSnap(text), { action: 'click', id: 'e1', page: 'other', forms: { f1: 'profile' } });
+    eq(move.type, 'click', text);
+    eq(move.finishForm, 'f1');
+  }
+  const signUp = P.fromModel(runOf(), finishSnap('Submit'), { action: 'click', id: 'e1', page: 'sign_in', forms: { f1: 'account' } });
+  eq(signUp.finishForm, 'f1', 'a sign-up\'s Submit, its password typed');
+});
+
+test('policy: the application\'s Submit is never a finish, whatever the model says', () => {
+  const profile = { action: 'click', id: 'e1', page: 'other', forms: { f1: 'profile' } };
+  const notFilled = (m, why) => eq(m.message, P.MSG.notFilled, why);
+  notFilled(P.fromModel(runOf(), finishSnap('Submit application'), profile), 'application words');
+  notFilled(P.fromModel(runOf(), finishSnap('Apply', { elements: [{ id: 'e1', tag: 'button', text: 'Apply', form: 'f1', forbidden: 'form_submit' }] }), profile), 'form_submit');
+  notFilled(P.fromModel(runOf(), finishSnap('Submit'), { action: 'click', id: 'e1', page: 'other', forms: { f1: 'application' } }), 'labelled application');
+  notFilled(P.fromModel(runOf(), finishSnap('Submit'), Object.assign({}, profile, { page: 'application_form' })), 'application page');
+  notFilled(P.fromModel(runOf(), finishSnap('Submit'), Object.assign({}, profile, { page: 'review' })), 'review page');
+  notFilled(P.fromModel(runOf(), finishSnap('Submit', { form: { present: true, ats: 'workday' } }), profile), 'known ATS');
+  notFilled(P.fromModel(runOf(), finishSnap('Submit', {
+    elements: [{ id: 'e1', tag: 'button', text: 'Submit', form: '', forbidden: 'submit' }] }), profile), 'in no form');
+  // Once an application is filled, the same Submit is the review page: done.
+  const filled = Object.assign(runOf(), { filledPages: 1 });
+  eq(P.fromModel(filled, finishSnap('Submit application'), profile).type, 'done');
+  // A filled profile never stands in for the application.
+  const profiled = Object.assign(runOf(), { profilePages: 2 });
+  notFilled(P.fromModel(profiled, finishSnap('Submit'), { action: 'done', page: 'review', forms: {} }), 'profile only');
+});
+
+test('snapshot: a form reports a password box nobody has typed into', () => {
+  const doc = page(`<main><form><h2>Create your account</h2>
+      <input type="email" aria-label="Email"><input type="password" aria-label="Password">
+      <input type="password" aria-label="Confirm password"><button>Create account</button></form></main>`,
+  'https://www.sourcingxpress.com/signup');
+  const snap = snapshot(doc);
+  ok(snap.forms[0].hasPassword);
+  ok(snap.forms[0].passwordEmpty);
+  for (const box of doc.querySelectorAll('input[type="password"]')) box.value = 'typed-by-the-person';
+  notOk(snapshot(doc).forms[0].passwordEmpty);
+});
+
+const PROFILE_PAGE = `<main><form id="onboard"><h2>Complete your profile</h2>
+    <input aria-label="Full name"><input aria-label="Current city"><input aria-label="Years of experience">
+    <button id="fin">Finish</button></form>
+  <form id="apply"><h2>Your application</h2><input aria-label="Cover note"><input aria-label="Notice period">
+    <input aria-label="Salary"><button id="send">Submit</button></form></main>`;
+
+test('click: a profile\'s Finish is pressed when the move names its form', () => {
+  const doc = page(PROFILE_PAGE, 'https://www.sourcingxpress.com/onboarding/jobseeker');
+  let clicks = 0;
+  doc.getElementById('fin').addEventListener('click', () => clicks++);
+  const snap = snapshot(doc);
+  const fin = snap.elements.find(e => e.text === 'Finish');
+  eq(click(fin.id).refused, 'submit', 'without the finish form, refused as before');
+  const res = click(fin.id, { finishForm: fin.form });
+  ok(res.ok);
+  eq(clicks, 1);
+});
+
+test('click: a finish is refused outside its form, for application words, and on a known ATS', () => {
+  const doc = page(PROFILE_PAGE, 'https://www.sourcingxpress.com/onboarding/jobseeker');
+  let clicks = 0;
+  doc.getElementById('send').addEventListener('click', () => clicks++);
+  let snap = snapshot(doc);
+  const fin = snap.elements.find(e => e.text === 'Finish');
+  const send = snap.elements.find(e => e.text === 'Submit');
+  eq(click(send.id, { finishForm: fin.form }).refused, 'submit', 'another form\'s Submit');
+  doc.getElementById('fin').textContent = 'Submit application';   // redrawn
+  eq(click(fin.id, { finishForm: fin.form }).refused, 'submit', 'names the application');
+  const wd = page(PROFILE_PAGE, 'https://acme.wd5.myworkdayjobs.com/en-US/careers/job/1/apply');
+  snap = snapshot(wd);
+  const wdFin = snap.elements.find(e => e.text === 'Finish');
+  eq(click(wdFin.id, { finishForm: wdFin.form }).refused, 'submit', 'a known ATS');
+  const footer = page(`<form id="f"><input aria-label="A"><input aria-label="B">
+    <button data-automation-id="pageFooterSubmitButton">Finish</button></form>`, 'https://careers.acme.com/profile');
+  snap = snapshot(footer);
+  eq(click(snap.elements[0].id, { finishForm: snap.elements[0].form }).refused, 'submit', 'an ATS submit id');
+  eq(clicks, 0);
 });
 
 await run('agent');

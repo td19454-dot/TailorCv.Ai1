@@ -8,8 +8,13 @@
 //   easy apply    LinkedIn's own form is the only way in       -> pause (out of scope)
 //   known form    a known ATS's application, not yet filled   -> fill it
 //   ats final     Workday / Oracle's own review step          -> done (the person submits)
-//   gate          password / verification code                -> pause (Phase 2 automates parts)
+//   gate          verification code                           -> pause
 //   otherwise                                                 -> ask the model
+//
+// A sign-up or a site's candidate profile in front of the application is filled
+// too (the model labels it "account" / "profile"), and its own last button
+// pressed; the person only types the password. A newsletter, job-alert,
+// contact or search form never is.
 //
 // What a page is — a posting, the application, a newsletter box beside it, the
 // review page — is the model's call (fromModel checks its answer). Rules that
@@ -31,7 +36,8 @@ const MAX_STEPS_KEPT = 40;
 export const MSG = {
   done: 'Reached the review page. Check everything, then click Submit yourself.',
   easyApply: 'This job uses LinkedIn Easy Apply. The agent only handles applications on the company’s own site — fill this one on LinkedIn.',
-  password: 'Sign in or create your account on this page, then press Continue.',
+  typePassword: 'Type a password for your new account (in both boxes if asked), then press Continue — the agent creates the account.',
+  signIn: 'Sign in on this page, then press Continue.',
   code: 'Enter the verification code you were sent, then press Continue.',
   steps: `Stopped after ${MAX_STEPS} steps — check where the application is, then press Continue.`,
   time: 'This application has been running for 20 minutes — check where it is, then press Continue.',
@@ -82,9 +88,11 @@ export function newRun({ tabId, job, now }) {
     steps: [],
     filled: {},               // formKey -> fills
     filledPages: 0,           // application pages filled so far: "done" needs one
+    profilePages: 0,          // sign-up / profile pages filled: never count towards "done"
     clicked: {},              // clickKey -> 1
     noProgress: 0,
     gateClearedFp: '',
+    fillPurpose: '',          // what the fill under way is: application | profile | account
     pending: null,            // { kind: 'click', fp, label, at, expectTab } | { kind: 'fill', key, at }
   };
 }
@@ -149,16 +157,46 @@ export function decide(run, snap, now) {
   const known = knownForm(snap);
   if (known) {
     const key = formKey(snap, known.id);
-    if (!run.filled[key]) return { type: 'fill', key, formId: known.id, label: known.heading || '' };
+    if (!run.filled[key]) return { type: 'fill', key, formId: known.id, label: known.heading || '', purpose: 'application' };
   }
   if (flags.atsFinal) return { type: 'done', message: MSG.done };
 
-  const fp = fingerprint(snap);
-  if (run.gateClearedFp !== fp) {
-    if (flags.codeInput) return pause(MSG.code);
-    if (flags.password) return pause(MSG.password);
-  }
+  // A password page goes to the model: a sign-up is filled, and only the click
+  // that would send it waits for the person's password (fromModel).
+  if (flags.codeInput && run.gateClearedFp !== fingerprint(snap)) return pause(MSG.code);
   return { type: 'ask_model' };
+}
+
+// Forms the agent fills: the application and what stands in front of it.
+// Mirrors routers/extension_agent.py FILLABLE / FINISH_PURPOSES.
+export const FILLABLE = ['application', 'profile', 'account'];
+const FINISH_PURPOSES = ['profile', 'account'];
+const NOT_FINISH_PAGES = ['application_form', 'review', 'confirmation'];
+export const APPLICATION_WORDS = /\b(application|apply)\b/i;
+
+/**
+ * Whether a submit-worded control is a profile's or sign-up's own last button
+ * ("Finish", "Submit" under SourcingXpress's onboarding), which the agent
+ * presses, rather than the application's Submit, which it never does. Every
+ * condition must hold; act.js checks them again on the live element.
+ */
+export function finishAllowed(el, snap, resp) {
+  const forms = (resp && resp.forms) || {};
+  if (!el || el.forbidden !== 'submit' || el.disabled || !el.form) return false;
+  if (!FINISH_PURPOSES.includes(forms[el.form])) return false;
+  if (NOT_FINISH_PAGES.includes(resp && resp.page)) return false;
+  if (APPLICATION_WORDS.test(`${el.text || ''} ${el.aria || ''}`)) return false;
+  return String((snap && snap.form && snap.form.ats) || 'generic').toLowerCase() === 'generic';
+}
+
+/** The pause before a click that would send a sign-up or sign-in with no password typed. */
+function passwordPause(el, snap, resp) {
+  if (!el.form || el.tag === 'a') return null;
+  const purpose = ((resp && resp.forms) || {})[el.form];
+  if (purpose !== 'account' && purpose !== 'sign_in') return null;
+  const form = ((snap && snap.forms) || []).find(f => f.id === el.form);
+  if (!form || !form.passwordEmpty) return null;
+  return pause(purpose === 'account' ? MSG.typePassword : MSG.signIn);
 }
 
 /**
@@ -174,18 +212,24 @@ export function fromModel(run, snap, resp) {
   if (r.action === 'click') {
     const el = ((snap && snap.elements) || []).find(e => e.id === r.id);
     if (!el) return pause(MSG.unsure);
-    if (el.forbidden === 'submit' || el.forbidden === 'form_submit') return reachedEnd(run);
-    if (el.forbidden || el.disabled) return pause(MSG.unsure);
+    const finish = finishAllowed(el, snap, r);
+    if (!finish && (el.forbidden === 'submit' || el.forbidden === 'form_submit')) return reachedEnd(run);
+    if ((el.forbidden && !finish) || el.disabled) return pause(MSG.unsure);
+    const waitForPassword = passwordPause(el, snap, r);
+    if (waitForPassword) return waitForPassword;
     if (run.clicked[clickKey(fingerprint(snap), el)]) return pause(MSG.repeat);
-    return { type: 'click', id: el.id, label: el.text || el.aria, reason };
+    const move = { type: 'click', id: el.id, label: el.text || el.aria, reason };
+    if (finish) move.finishForm = el.form;
+    return move;
   }
   if (r.action === 'fill_form') {
     const form = ((snap && snap.forms) || []).find(f => f.id === r.form);
     if (!form) return pause(MSG.noForm);
-    if (!r.forms || r.forms[form.id] !== 'application') return pause(MSG.notApplication);
+    const purpose = r.forms && r.forms[form.id];
+    if (!FILLABLE.includes(purpose)) return pause(MSG.notApplication);
     const key = formKey(snap, form.id);
     if ((run.filled[key] || 0) >= MAX_FILLS_PER_STEP) return pause(reason || MSG.unsure);
-    return { type: 'fill', key, formId: form.id, label: form.heading || '', reason };
+    return { type: 'fill', key, formId: form.id, label: form.heading || '', reason, purpose };
   }
   if (r.action === 'done') return reachedEnd(run);
   if (r.action === 'wait_for_user') return pause(reason || MSG.unsure);
@@ -217,7 +261,8 @@ export function publicView(run) {
     message: run.message,
     blockers: run.blockers || [],
     pauseSource: run.pauseSource || '',
-    job: { role: (run.job && run.job.role) || '', company: (run.job && run.job.company) || '' },
+    job: { role: (run.job && run.job.role) || '', company: (run.job && run.job.company) || '',
+           url: (run.job && run.job.url) || '' },
     steps: run.steps.slice(-12),
     stepCount: run.stepCount,
   };
