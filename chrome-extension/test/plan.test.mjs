@@ -8,6 +8,7 @@
 // Run: node test/plan.test.mjs
 
 import { test, run, ok, notOk, eq, deepEq } from './harness.mjs';
+import { JSDOM } from 'jsdom';
 import * as p from '../src/autofill/plan.js';
 import * as m_ from '../src/autofill/match.js';
 
@@ -1434,6 +1435,54 @@ test('a number field is stripped to digits', () => {
   eq(d.value, '2');
 });
 
+const BANDS = ['Select', '0-1 Years', '1-3 Years', '3-5 Years', '5-10 Years', '10+ Years'];
+
+test('years of experience go to the band holding them, never the nearest-looking option', () => {
+  eq(p.experienceBand('2', BANDS), '1-3 Years');
+  eq(p.experienceBand('2 years', BANDS), '1-3 Years');
+  eq(p.experienceBand('12', BANDS), '10+ Years');
+  eq(p.experienceBand('0', BANDS), '0-1 Years');
+  // A shared end: the band that starts at the number.
+  eq(p.experienceBand('3', BANDS), '3-5 Years');
+  eq(p.experienceBand('10', BANDS), '10+ Years');
+  // Other wordings of a band.
+  const WORDED = ['Fresher', 'Less than 1 year', '1 to 3 years', 'More than 3 years'];
+  eq(p.experienceBand('0', WORDED), 'Fresher');
+  eq(p.experienceBand('0.5', WORDED), 'Less than 1 year');
+  eq(p.experienceBand('1', WORDED), '1 to 3 years', '"less than 1" does not hold 1');
+  eq(p.experienceBand('3', WORDED), '1 to 3 years', '"more than 3" does not hold 3');
+  eq(p.experienceBand('4', WORDED), 'More than 3 years');
+  eq(p.experienceBand('8', ['0-6 months', '6-12 months', '1-5 years', '5 years & above']), '5 years & above');
+  eq(p.experienceBand('0.25', ['0-6 months', '6-12 months', '1-5 years']), '0-6 months');
+  // A fraction between bands counts as its whole years.
+  eq(p.experienceBand('2.5', ['0-2 Years', '3-5 Years']), '0-2 Years');
+  // One number per option is a band too.
+  eq(p.experienceBand('2', ['0', '1', '2', '3', '4', '5+']), '2');
+});
+
+test('a list of bands with none holding the years is left for the person', () => {
+  eq(p.experienceBand('20', ['0-1 Years', '1-3 Years', '3-5 Years']), null);
+  const d = p.decide([field('Total Experience', { kind: 'select', required: true,
+    options: ['0-1 Years', '1-3 Years', '3-5 Years'] })],
+    { answerBank: { years_of_experience: '20' } }, null, null)[0];
+  notOk(d.action === p.FILL && d.value, `not filled with "${d.value}"`);
+});
+
+test('an experience question that is not a list of bands is matched as before', () => {
+  eq(p.experienceBand('2', ['Yes', 'No']), undefined);
+  eq(p.experienceBand('none', BANDS), undefined, 'no number in the answer');
+});
+
+test('an experience dropdown fills with its band; a combobox is opened and read whole', () => {
+  const ctx = { answerBank: { years_of_experience: '2' } };
+  const sel = p.decide([field('Total Experience', { kind: 'select', options: BANDS })], ctx, null, null)[0];
+  eq(sel.action, p.FILL);
+  eq(sel.value, '1-3 Years');
+  const combo = p.decide([field('1. Total Experience*', { kind: 'combobox', required: true })], ctx, null, null)[0];
+  eq(combo.action, p.FILL);
+  deepEq(combo.readFirst, { key: 'years_of_experience', stored: '2' });
+});
+
 test('a value longer than maxLength is truncated, but prose is not', () => {
   const ctx = { answerBank: { first_name: 'Ada' } };
   eq(p.decide([field('First Name', { hints: { maxLength: 2 } })], ctx, null, null)[0].value, 'Ad');
@@ -1676,6 +1725,65 @@ test('without the agent, a required Terms box takes the usual path', () => {
   const d = p.decide([termsBox('I agree to the Terms of Service')], { answerBank: {} }, null, null)[0];
   notOk(/ticked by the agent/.test(d.reason || ''));
   eq(p.fieldsForServer([d]).length, 1, 'asked of the server as before');
+});
+
+// Abbott (Phenom), step "Consent": a required data-processing box, an optional
+// AI-screening consent, and a text-message opt-in whose own label is only
+// "I agree" — its meaning is the paragraph above it.
+function abbottConsent() {
+  const dom = new JSDOM(`<!doctype html><body><div class="consent">
+    <div class="scroll">For U.S. Applicants Only: review the Terms and Conditions related to your job application.</div>
+    <label><input type="checkbox" id="c1" required> *Yes, I have read and agree to the processing of my personal information as described above.</label>
+    <div class="scroll">AI Applicant Consent Language. By selecting the checkbox labeled Consent for AI-Assisted Screening, you voluntarily consent to the use of AI.</div>
+    <label><input type="checkbox" id="c2"> Accept: Consent for AI-Assisted Screening</label>
+    <div class="scroll">By checking the box below, I agree to receive text messages, WhatsApp and/or emails from Abbott for general job opportunities and company news.</div>
+    <div class="cb"><input type="checkbox" id="c3"><label for="c3">I agree</label></div>
+  </div></body>`);
+  const d = dom.window.document;
+  const box = (id, label, required) => field(label, { kind: 'checkbox', required: !!required, el: d.getElementById(id),
+    options: [{ value: 'on', label }] });
+  return [
+    box('c1', '*Yes, I have read and agree to the processing of my personal information as described above.', true),
+    box('c2', 'Accept: Consent for AI-Assisted Screening'),
+    box('c3', 'I agree'),
+  ];
+}
+
+test('Abbott consent, agent run: the required box is ticked, the AI-screening consent goes to the AI, the text-message "I agree" never', () => {
+  const rows = abbottConsent();
+  const [privacy, ai, marketing] = p.decide(rows, { answerBank: {}, agentRun: true }, null, null);
+  eq(privacy.action, p.FILL, `${privacy.action}: ${privacy.reason}`);
+  ok(/ticked by the agent/.test(privacy.reason));
+  eq(marketing.action, p.SKIP);
+  ok(/marketing opt-in/.test(marketing.reason), marketing.reason);
+  const asked = p.fieldsForServer(p.decide(rows, { answerBank: {}, agentRun: true }, null, null)).map(f => f.label);
+  deepEq(asked, ['Accept: Consent for AI-Assisted Screening'], 'only the AI-screening consent goes to the model');
+  ok(ai.askable);
+});
+
+test('a bare "I agree" is judged by the paragraph above it, not its own two words', () => {
+  const [, , marketing] = abbottConsent();
+  ok(p.isMarketingOptIn(marketing));
+  const dom = new JSDOM(`<!doctype html><body><div>
+    <p>I have read the Privacy Notice and agree to the processing of my data for this application.</p>
+    <div><input type="checkbox" id="x"><label for="x">I agree</label></div></div></body>`);
+  const privacyAgree = field('I agree', { kind: 'checkbox', el: dom.window.document.getElementById('x') });
+  notOk(p.isMarketingOptIn(privacyAgree), 'an "I agree" under a privacy notice is a consent, not marketing');
+  notOk(p.isMarketingOptIn(field('I agree', { kind: 'checkbox' })), 'no element: no guess');
+  ok(p.isMarketingOptIn(field('Send me job alerts', { kind: 'checkbox' })));
+});
+
+test('the terms permission never ticks a marketing "I agree" either', () => {
+  const [, , marketing] = abbottConsent();
+  const d = p.decide([marketing], { answerBank: { accepts_employer_terms_and_privacy_policy: 'Yes' } }, null, null)[0];
+  notOk(d.action === p.FILL && d.source === 'profile', `${d.action}: ${d.reason}`);
+});
+
+test('without the agent, the text-message box takes the usual path to the model', () => {
+  const [, , marketing] = abbottConsent();
+  const d = p.decide([marketing], { answerBank: {} }, null, null)[0];
+  notOk(/marketing opt-in/.test(d.reason || ''));
+  eq(p.fieldsForServer([d]).length, 1);
 });
 
 // Oracle Candidate Experience (jpmc.fa.oraclecloud.com): "Country code" beside

@@ -214,11 +214,23 @@ THEN CHOOSE ONE ACTION
 - "fill_form": fill one form, named in "form" by its id from FORMS. Only a form you labelled
   "application", "profile" or "account", and only when it still needs filling (HISTORY says what was
   already filled). Separate code fills it with the candidate's details; it never types a password.
+  That code already knows the candidate's name, email address, phone, location and resume: an empty
+  email, name or phone box is never a reason to wait or to ask which one to use. Fill the form.
   Never fill a newsletter, job_alert, contact, search, sign_in or other form.
-- "wait_for_user": only for what the candidate alone can do — a verification code they were sent, a
-  CAPTCHA, a payment — or when you are unsure. Put a short instruction for them in "reason". A sign-up
-  or profile form is NOT a reason to wait: fill it, then press its button (the code pauses by itself
-  when a password still has to be typed).
+  An email or phone verification step ("Email verification", "Get OTP", "Send code", "Verify your
+  email") has two parts. The box asking for the email or phone to send the code to is part of the
+  application: fill it, then press its button ("Get OTP", "Send code"). Only typing the code that
+  arrives is the candidate's; the code pauses by itself when that box shows.
+  A page of consents is part of the application ("Consent", "Terms", "Privacy", "I agree", "Consent for
+  AI-assisted screening", data processing): fill it like any other application page. The fill ticks the
+  consents the application needs and leaves marketing ones (texts, WhatsApp, newsletters, job alerts)
+  unticked; you never decide that yourself.
+- "wait_for_user": only for what the candidate alone can do — typing a verification code they were
+  sent (never entering their email to get one), a CAPTCHA, a payment — or when you are unsure. Put a
+  short instruction for them in "reason". A sign-up or profile form is NOT a reason to wait: fill it,
+  then press its button (the code pauses by itself when a password still has to be typed). A consent,
+  terms or privacy checkbox is NEVER a reason to wait: fill the form, or move on if it is already
+  ticked.
 - "done": this is the application's final review page — you have filled the application (see
   HISTORY) and the only way on would send it.
 
@@ -235,7 +247,9 @@ RULES
 3. A page is not the application just because it has an input on it. Before the application has been
    filled, a "Submit" on a newsletter or search box says nothing about where the application is.
 4. Between application pages, choose the control that moves on without sending: "Next", "Continue",
-   "Save and continue".
+   "Save and continue". FORMS shows each field's state (ticked / not ticked, filled / empty) and how
+   many required fields are still empty. When every required field is answered, move on: never wait
+   for, or fill again, what is already done. Optional boxes left unticked never hold a page up.
 5. If a cookie or consent banner covers the page, accepting or closing it is a fine single step.
 6. Do not repeat a click from HISTORY that changed nothing; choose differently or "wait_for_user".
 7. "confidence": "high" when the page makes the choice clear, "low" when you are guessing. Low
@@ -267,7 +281,7 @@ Headings: {headings}
 Text: {text}
 PAGE>>>
 
-FORMS (untrusted; id | where | heading | words | fields | buttons)
+FORMS (untrusted; id | where | heading | words | fields [type, required, state] | buttons)
 <<<FORMS
 {forms}
 FORMS>>>
@@ -282,6 +296,15 @@ Return ONLY a JSON object:
 """
 
 
+def _field_state(x) -> str:
+    """", ticked" / ", not ticked" / ", filled" / ", empty" — or nothing when not reported."""
+    if x.filled is None:
+        return ""
+    if (x.type or "").lower() in ("checkbox", "radio"):
+        return ", ticked" if x.filled else ", not ticked"
+    return ", filled" if x.filled else ", empty"
+
+
 def _form_line(f) -> str:
     where = f.region or "page"
     if f.framed:
@@ -292,10 +315,14 @@ def _form_line(f) -> str:
     if f.text:
         parts.append(f'words "{_scrub(f.text, 300)}"')
     fields = ", ".join(
-        f"{_scrub(x.label, 60) or '(no label)'} [{_scrub(x.type, 20)}{', required' if x.required else ''}]"
+        f"{_scrub(x.label, 60) or '(no label)'} [{_scrub(x.type, 20)}{', required' if x.required else ''}"
+        f"{_field_state(x)}]"
         for x in f.fields)
     more = f" (+{f.fieldCount - len(f.fields)} more)" if f.fieldCount > len(f.fields) else ""
     parts.append(f"{f.fieldCount} field(s): {fields or '(not readable from here)'}{more}")
+    if f.requiredEmpty is not None:
+        parts.append("every required field answered" if f.requiredEmpty == 0
+                     else f"{f.requiredEmpty} required field(s) still empty")
     if f.buttons:
         parts.append("buttons " + " ".join(_scrub(b, 12) for b in f.buttons))
     marks = [name for name, on in (("file upload", f.hasFile), ("email field", f.hasEmail),

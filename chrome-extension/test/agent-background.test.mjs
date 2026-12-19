@@ -55,9 +55,12 @@ function fakeChrome(pages, modelAnswers) {
     },
     webNavigation: { onCreatedNavigationTarget: listeners() },
   };
-  const env = { calls: 0 };
-  const fetch = async () => {
+  const env = { calls: 0, bodies: [] };
+  const fetch = async (url, opts) => {
     env.calls += 1;
+    try { env.bodies.push(JSON.parse(opts.body)); } catch (_) { /* not JSON */ }
+    // A page that changes while the model reads it.
+    if (env.onFetch) env.onFetch(env.calls);
     const answer = modelAnswers.shift();
     return { ok: true, status: 200, json: async () => answer };
   };
@@ -455,6 +458,157 @@ test('a job board: sign up (password typed by the person), finish the profile, f
   eq(r3.filledPages, 1);
   eq(env.sent.filter(([, type]) => type === 'AGENT_CLICK').length, 2,
     'Create account and Finish pressed; the application\'s Submit never');
+});
+
+
+test('the model is told which consents are ticked and that nothing required is left (Abbott), never a value', async () => {
+  const CONSENT = snap({ url: 'https://jobs.abbott/us/en/apply?step=1&stepname=Consent',
+    form: { present: true, fieldCount: 3, ats: 'generic' },
+    forms: [
+      { id: 'f1', heading: 'Consent', fieldCount: 3, requiredEmpty: 0, fields: [
+        { label: 'Yes, I agree to the processing of my personal information', type: 'checkbox', required: true, filled: true },
+        { label: 'I agree', type: 'checkbox', filled: false }] },
+      { id: 'frame', heading: 'Application form embedded', fieldCount: 4, framed: true, fields: [] },
+    ],
+    elements: [{ id: 'e1', tag: 'button', text: 'Next', form: 'f1' }] });
+  const pages = {};
+  const env = fakeChrome(pages, [{ page: 'application_form', forms: { f1: 'application' }, action: 'wait_for_user', reason: 'Stop.' }]);
+  const agent = loadBundle(env);
+  pages[40] = fakePage([CONSENT], {});
+  await agent.handleMessage({ type: 'AGENT_START', job: {} }, { tab: { id: 40 } });
+  await waitFor(() => env.bodies.length === 1, 8000, 'the model call');
+  const [consent, frame] = env.bodies[0].forms;
+  deepEq(consent.fields.map(f => f.filled), [true, false]);
+  eq(consent.requiredEmpty, 0);
+  eq(frame.requiredEmpty, null, 'an embedded form\'s state is unknown, not "nothing left"');
+  await agent.handleMessage({ type: 'AGENT_STOP' }, { tab: { id: 40 } });
+});
+
+// Abbott's My Information, every required field answered: Next disabled for a
+// few seconds, then enabled by the page itself (Dec 2026).
+const ABBOTT_INFO = (busy) => snap({ url: 'https://www.jobs.abbott/us/en/apply?step=1&stepname=personalInformation',
+  form: { present: true, fieldCount: 14, ats: 'generic' },
+  forms: [{ id: 'f1', heading: 'My Information', fieldCount: 14, requiredEmpty: 0,
+    fields: [{ label: 'First Name', type: 'text', required: true, filled: true }] }],
+  elements: [{ id: 'e1', tag: 'button', text: 'Next', form: 'f1', disabled: !!busy }],
+  busy });
+
+test('a busy page is not judged until it is ready: Next disabled over an answered form (Abbott)', async () => {
+  const pages = {};
+  const env = fakeChrome(pages, [{ page: 'application_form', forms: { f1: 'application' }, action: 'wait_for_user', reason: 'Stop.' }]);
+  const agent = loadBundle(env);
+  pages[41] = fakePage([ABBOTT_INFO('next_disabled'), ABBOTT_INFO('')], {});
+  setTimeout(() => pages[41].go(1), 1200);
+  await agent.handleMessage({ type: 'AGENT_START', job: {} }, { tab: { id: 41 } });
+  await waitFor(() => env.bodies.length === 1, 8000, 'the model call');
+  eq(env.bodies[0].elements[0].disabled, false, 'the model saw Next enabled, not the busy page');
+  ok(!('busy' in env.bodies[0]), 'busy is the worker\'s own, not sent');
+  await agent.handleMessage({ type: 'AGENT_STOP' }, { tab: { id: 41 } });
+});
+
+test('a page busy past the load wait is judged as it is, not waited on forever', async () => {
+  const pages = {};
+  const env = fakeChrome(pages, [{ page: 'application_form', forms: { f1: 'application' }, action: 'wait_for_user', reason: 'Stop.' }]);
+  const agent = loadBundle(env);
+  pages[42] = fakePage([ABBOTT_INFO('loading')], {});
+  const start = Date.now();
+  await agent.handleMessage({ type: 'AGENT_START', job: {} }, { tab: { id: 42 } });
+  await waitFor(() => env.bodies.length === 1, 8000, 'the model call');
+  ok(Date.now() - start >= 2400, 'it waited the load wait (2.5 s in tests) first');
+  await agent.handleMessage({ type: 'AGENT_STOP' }, { tab: { id: 42 } });
+});
+
+// Abbott's posting (payload, Dec 2026): first only the careers shell — top bar,
+// talent community, footer — then the job with APPLY NOW.
+const ABBOTT_POSTING_URL = 'https://www.jobs.abbott/us/en/job/ABLAUS31164947ENUSEXTERNAL/AI-Engineer';
+const ABBOTT_SHELL = snap({ url: ABBOTT_POSTING_URL, title: 'AI Engineer job at Abbott | Abbott Careers',
+  headings: ['CREATING POSSIBILITIES', "WE'RE RECOGNIZED AROUND THE WORLD", 'JOIN OUR TALENT COMMUNITY'],
+  elements: [{ id: 'e1', tag: 'a', text: 'JOIN NOW' }, { id: 'e2', tag: 'a', text: 'EEO (ENGLISH)' },
+    { id: 'e3', tag: 'a', text: 'Skip to main content' }, { id: 'e4', tag: 'a', text: 'Careers', region: 'header' }] });
+const ABBOTT_POSTING = snap({ url: ABBOTT_POSTING_URL, title: 'AI Engineer job at Abbott | Abbott Careers',
+  headings: ['AI ENGINEER', 'Job Description', 'JOIN OUR TALENT COMMUNITY'],
+  elements: [{ id: 'e1', tag: 'a', text: 'APPLY NOW', apply: true }, { id: 'e2', tag: 'button', text: 'SAVE JOB' },
+    { id: 'e3', tag: 'a', text: 'JOIN NOW' }] });
+const NO_APPLY = { page: 'other', forms: {}, action: 'wait_for_user',
+  reason: 'The page shows no application link or job details; please help locate the Apply button.' };
+
+test('a page that drew while the model read it is judged again, not paused on (Abbott posting)', async () => {
+  const pages = {};
+  const env = fakeChrome(pages, [NO_APPLY,
+    { page: 'job_posting', forms: {}, action: 'click', id: 'e1', reason: 'Apply now.' }]);
+  const agent = loadBundle(env);
+  pages[43] = fakePage([ABBOTT_SHELL, ABBOTT_POSTING], { click: () => ({ next: 1 }) });
+  env.onFetch = n => { if (n === 1) pages[43].go(1); };
+  await agent.handleMessage({ type: 'AGENT_START', job: {} }, { tab: { id: 43 } });
+  await waitFor(() => env.sent.some(([, type, id]) => type === 'AGENT_CLICK' && id === 'e1'), 10000, 'the click on APPLY NOW');
+  eq(env.calls, 2, 'asked once about the shell, once about the posting');
+  eq(env.bodies[1].elements[0].text, 'APPLY NOW');
+  const run = JSON.parse(JSON.stringify(env.store['tcv_agent:43']));
+  ok(run.steps.some(s => /changed while it was being read/.test(s.label)), 'the panel says why it looked again');
+  ok(!run.steps.some(s => /no application link/.test(s.label)), 'no pause');
+  await agent.handleMessage({ type: 'AGENT_STOP' }, { tab: { id: 43 } });
+});
+
+test('a page that did not change pauses on the model\'s answer, with one model call', async () => {
+  const pages = {};
+  const env = fakeChrome(pages, [NO_APPLY, { page: 'job_posting', forms: {}, action: 'click', id: 'e1', reason: 'never asked' }]);
+  const agent = loadBundle(env);
+  pages[44] = fakePage([ABBOTT_SHELL], {});
+  await agent.handleMessage({ type: 'AGENT_START', job: {} }, { tab: { id: 44 } });
+  await waitFor(() => (env.store['tcv_agent:44'] || {}).status === 'paused', 8000, 'the pause');
+  await new Promise(r => setTimeout(r, 1500));
+  eq(env.calls, 1);
+  ok(/no application link/.test(env.store['tcv_agent:44'].message));
+  await agent.handleMessage({ type: 'AGENT_STOP' }, { tab: { id: 44 } });
+});
+
+// Abbott's Next (trace, Dec 2026): a spinner over the old step for longer than
+// the click wait, then the next step. Two such steps paused the run as "didn't
+// change" on pages that had moved on.
+const ABBOTT_STEP = (stepname, busy) => snap({ url: `https://www.jobs.abbott/us/en/apply?step=1&stepname=${stepname}`,
+  headings: [stepname], form: { present: true, fieldCount: 5, ats: 'generic' },
+  forms: [{ id: 'f1', heading: stepname, fieldCount: 5, requiredEmpty: 0 }],
+  elements: [{ id: 'e1', tag: 'button', text: 'Next', form: 'f1' }, { id: 'e2', tag: 'button', text: 'Back' }],
+  busy });
+const NEXT = { page: 'application_form', forms: { f1: 'application' }, action: 'click', id: 'e1', confidence: 'high' };
+
+test('two slow Next presses in a row, each under a spinner past the click wait, do not pause the run (Abbott)', async () => {
+  const pages = {};
+  const env = fakeChrome(pages, [NEXT, NEXT, { page: 'review', forms: {}, action: 'wait_for_user', reason: 'Stop here.' }]);
+  const agent = loadBundle(env);
+  // Past the click's 1.5 s settle + 4 s wait; inside that plus the 2.5 s test load wait.
+  const SLOW_MS = 6800;
+  pages[45] = fakePage([
+    ABBOTT_STEP('applicationQuestions', ''), ABBOTT_STEP('applicationQuestions', 'loading'),
+    ABBOTT_STEP('voluntaryDisclosures', ''), ABBOTT_STEP('voluntaryDisclosures', 'loading'),
+    ABBOTT_STEP('applicationReview', ''),
+  ], {
+    click: (id, at) => {
+      if (id !== 'e1' || (at !== 0 && at !== 2)) return null;
+      setTimeout(() => pages[45].go(at + 2), SLOW_MS);
+      return { next: at + 1 };   // the spinner, over the step just left
+    },
+  });
+  await agent.handleMessage({ type: 'AGENT_START', job: {} }, { tab: { id: 45 } });
+  await waitFor(() => (env.store['tcv_agent:45'] || {}).status === 'paused', 30000, 'the pause');
+  const run = env.store['tcv_agent:45'];
+  eq(run.message, 'Stop here.', 'reached the review step by itself');
+  eq(pages[45].state, 4);
+  ok(!run.steps.some(s => /Nothing changed|didn’t change/.test(s.label)), 'no slow step counted as a failed click');
+  eq(env.sent.filter(([, type]) => type === 'AGENT_CLICK').length, 2, 'each Next pressed once');
+});
+
+test('a Next that never changes the page is still noted and not pressed forever', async () => {
+  const pages = {};
+  const env = fakeChrome(pages, [NEXT, NEXT, NEXT]);
+  const agent = loadBundle(env);
+  pages[46] = fakePage([ABBOTT_STEP('applicationQuestions', '')], {});
+  await agent.handleMessage({ type: 'AGENT_START', job: {} }, { tab: { id: 46 } });
+  await waitFor(() => (env.store['tcv_agent:46'] || {}).status === 'paused', 15000, 'the pause');
+  const run = env.store['tcv_agent:46'];
+  ok(run.steps.some(s => /^Nothing changed after/.test(s.label)), `the dead click is in the log: ${run.steps.map(s => s.label).join(' | ')}`);
+  ok(/repeat a click|didn’t change/.test(run.message), run.message);
+  eq(env.sent.filter(([, type]) => type === 'AGENT_CLICK').length, 1, 'pressed once, not again on the same page');
 });
 
 await run('agent background');

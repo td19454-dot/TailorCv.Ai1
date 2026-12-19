@@ -787,4 +787,21 @@ test('readComboboxOptions gives up quietly when no menu appears', async () => {
     });
 });
 
+test('closing a list: Escape on a page, never inside a popup, where it would close the popup', async () => {
+  await withDoc(`<form><input id="page" role="combobox"></form>
+    <div role="dialog" id="dlg"><form><input id="inner" role="combobox"></form></div>`, async (env) => {
+    const keys = [];
+    env.document.addEventListener('keydown', e => keys.push(`${e.target.id}:${e.key}`));
+    d.dismissListbox(env.document.getElementById('page'));
+    deepEq(keys, ['page:Escape'], 'a dropdown on the page still gets its Escape');
+    keys.length = 0;
+    const inner = env.document.getElementById('inner');
+    inner.focus();
+    eq(env.document.activeElement, inner);
+    d.dismissListbox(inner);
+    deepEq(keys, [], 'no Escape inside the popup');
+    notOk(env.document.activeElement === inner, 'the focus left the field instead');
+  });
+});
+
 await run('discover.js');

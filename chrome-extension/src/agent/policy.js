@@ -113,6 +113,19 @@ export function fingerprint(snap) {
   return hash(`${urlNoHash(snap && snap.url)}|${(snap && snap.step) || ''}|${els}`);
 }
 
+/**
+ * Whether the page is not the one a snapshot showed: its controls (fingerprint),
+ * its headings, or its forms differ. Not its words, which a carousel or a clock
+ * changes on a page that is otherwise the same.
+ */
+export function pageChanged(a, b) {
+  if (!a || !b) return false;
+  if (fingerprint(a) !== fingerprint(b)) return true;
+  if ((a.headings || []).join('|') !== (b.headings || []).join('|')) return true;
+  const forms = s => (s.forms || []).map(f => `${f.id}:${f.fieldCount || 0}`).join('|');
+  return forms(a) !== forms(b);
+}
+
 /** Which application step a fill belongs to. Workday keeps one URL for every step. */
 export function stepKey(snap) {
   let path = '';

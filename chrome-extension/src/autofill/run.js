@@ -261,6 +261,12 @@ export function pageBlockers(decisions) {
     if (!row || !row.required || seen.has(d.key)) continue;
     let reason = '';
     if (row.kind === 'file') {
+      // Gone from the page, like any other field below. IDfy swaps its Upload
+      // Resume box for a chip ("Shubham_Sarkar_...", cut short, no ".pdf")
+      // once it holds the file; the box we kept, off the page, read as empty
+      // and auto-apply paused on "needs a file" over an attached resume (Dec
+      // 2026). An empty box the page puts back is a new field the next scan finds.
+      if (!row.el || !row.el.isConnected) continue;
       if (!hasUploadedFile(row.el)) reason = 'needs a file';
     } else {
       const now = reprobe(row);
@@ -1427,6 +1433,7 @@ export async function answerField(decision, value, remember) {
   // list first where the planner did: EEO lists filter by substring as you type.
   if (decision.readFirst) decision.readFirst = { key: '', stored: decision.value };
   decision.candidates = [];
+  decision.place = null;   // their own pick may be another city
   decision.drill = null;
   decision.hierarchy = null;
   const result = await applyDecision(decision);

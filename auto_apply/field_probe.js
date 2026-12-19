@@ -66,6 +66,7 @@
       if (inner) return inner;
     }
     if (tag === 'input' || tag === 'select' || tag === 'textarea') return n;
+    if (comboFrame(n)) return only(n) || n;
     if (attr(n, 'role') === 'combobox' || isEditable(n)) return n;
     // A <button> that opens a listbox is itself the dropdown (Workday).
     if (tag === 'button' && attr(n, 'aria-haspopup') === 'listbox') return n;
@@ -88,10 +89,37 @@
   }
 
   // The single control inside `n`, or null when it holds none or several.
+  // A combobox frame around its own input is not a second control: see
+  // comboFrame.
   function only(n) {
     let found;
     try { found = n.querySelectorAll(CONTROL_SEL); } catch (e) { return null; }
-    return found && found.length === 1 ? found[0] : null;
+    if (!found) return null;
+    const own = Array.prototype.filter.call(found, x => !comboFrame(x));
+    return own.length === 1 ? own[0] : null;
+  }
+
+  // A role="combobox" FRAME around the input that is the real field: Material
+  // UI v4's Autocomplete (<div class="MuiAutocomplete-root" role="combobox">
+  // holding <input id="mui-41490">), the ARIA 1.1 pattern. Counted as a second
+  // control it split every IDfy dropdown into two unnamed fields and stopped
+  // the search for "1. Total Experience*" at the widget's edge (TurboHire, Dec
+  // 2026). The input is the field; the frame is how it is drawn.
+  function comboFrame(el) {
+    if (!el || attr(el, 'role') !== 'combobox') return false;
+    const tag = (el.tagName || '').toLowerCase();
+    if (tag === 'input' || tag === 'textarea') return false;
+    try { return !!el.querySelector('input:not([type="hidden"]), textarea'); } catch (e) { return false; }
+  }
+
+  // The combobox frame this input sits in, or null. See comboFrame.
+  function comboFrameOf(el) {
+    let n = el && el.parentElement;
+    for (let depth = 0; n && depth < 6; depth++, n = n.parentElement) {
+      if (comboFrame(n)) return n;
+      if (isFormLevel(n)) break;
+    }
+    return null;
   }
 
   // A label's text without the help tucked inside it. D. E. Shaw's labels hold a
@@ -173,7 +201,11 @@
 
     const fs = el.closest && el.closest('fieldset');
     if (fs) { const lg = fs.querySelector('legend'); if (lg) return txt(lg); }
-    return attr(el, 'placeholder') || wrapperText(el);
+    // The question in the field's own block before the hint inside the box: a
+    // placeholder is an example answer ("Please enter the value in Full, e.g -
+    // 3500000"), and taken as the name it hid "2. Current CTC ( in INR )*" and
+    // its "*" (IDfy, Dec 2026). Still the name when the block says nothing.
+    return wrapperText(el) || attr(el, 'placeholder');
   }
 
   // Last resort: the field's name as plain text in its own wrapper, with no
@@ -182,9 +214,14 @@
   // control — so it never reads the field above; and short text only, so a
   // paragraph of instructions is not taken for a name.
   const WRAPPER_DROP_SEL = 'input, select, textarea, button, [role="listbox"], [role="option"], [role="alert"], [aria-live], [class*="error" i], [class*="helper" i], [class*="hint" i]';
+  // Up to WRAPPER_TEXT_LEVELS: a Material UI dropdown sits eight levels under
+  // its question ("1. Total Experience*" beside a <fieldset> holding the
+  // Autocomplete — IDfy, Dec 2026). The bound that matters is the one-control
+  // test, not the depth.
+  const WRAPPER_TEXT_LEVELS = 10;
   function wrapperText(el) {
     let n = el.parentElement;
-    for (let depth = 0; n && depth < 5; depth++, n = n.parentElement) {
+    for (let depth = 0; n && depth < WRAPPER_TEXT_LEVELS; depth++, n = n.parentElement) {
       if (only(n) !== el || isFormLevel(n)) break;
       let clone = null;
       try {
@@ -394,12 +431,15 @@
                options: null };
 
     } else if (tag === 'textarea' || tag === 'input' || attr(el, 'role') === 'combobox') {
-      const cont = rsContainer(el);
+      // Material UI v4 marks its frame, not the input, as the combobox (see
+      // comboFrame): typed into as plain text, an IDfy dropdown keeps nothing.
+      const frame = tag === 'input' ? comboFrameOf(el) : null;
+      const cont = rsContainer(el) || frame;
       const single = cont && cont.querySelector('[class*="singleValue"], [class*="single-value"], [class*="multiValue"], [class*="multi-value"]');
       const ph = cont && cont.querySelector('[class*="placeholder"]');
       const hidden = cont && cont.querySelector('input[type="hidden"][name]');
       const isCombo = !!(single || ph || attr(el, 'role') === 'combobox'
-                         || attr(el, 'aria-haspopup') === 'listbox');
+                         || attr(el, 'aria-haspopup') === 'listbox' || frame);
       if (isCombo && cont) {
         kind = 'combobox';
         // react-select renders the committed value into the wrapper and
@@ -424,6 +464,12 @@
         // widget that ignored the pick and left the typed text in the box.
         else if (String(el.value || '').trim() && attr(el, 'aria-expanded') === 'false'
                  && attr(el, 'role') === 'combobox') { value = String(el.value).trim(); }
+        // The same for Material UI, whose frame says whether it is open: closed,
+        // the input shows the option picked (it puts back the pick, or nothing,
+        // when typed text was never chosen).
+        else if (frame && String(el.value || '').trim() && attr(frame, 'aria-expanded') === 'false') {
+          value = String(el.value).trim();
+        }
         else if (ph) { value = ''; }
         else if (cont.querySelector('[role="option"], [role="listbox"], [class*="menu"]')) {
           // The menu is OPEN, so nothing has been chosen yet. Falling through
@@ -533,6 +579,15 @@
     try {
       wide = el.closest('[data-automation-id^="formField"], label, [class*="field"], [class*="form-group"]');
     } catch (e) {}
+    // Material UI draws a checkbox or radio as an icon in a frame and lays the
+    // real input over it at opacity 0, so the input alone always reads as
+    // hidden. IDfy's required privacy box (TurboHire, Dec 2026) was left out of
+    // the fields for it and Next stayed disabled. The frame is what is drawn;
+    // a hidden section around it still hides it. Class names carry a number
+    // suffix ("MuiCheckbox-root-945"), hence the substring match.
+    if (!wide) {
+      try { wide = el.closest('[class*="MuiCheckbox-root"], [class*="MuiRadio-root"]'); } catch (e) {}
+    }
     return wide || el;
   }
 
@@ -743,6 +798,8 @@
       let found = [];
       try { found = Array.prototype.slice.call(node.querySelectorAll(FILLABLE_SEL)); } catch (e) {}
       for (let i = 0; i < found.length; i++) {
+        // A combobox frame is drawn around its input, which is the field.
+        if (comboFrame(found[i])) continue;
         if (!seen.has(found[i])) { seen.add(found[i]); els.push(found[i]); }
       }
       let all = [];

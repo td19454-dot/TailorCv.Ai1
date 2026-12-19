@@ -51,6 +51,7 @@
         if (inner) return inner;
       }
       if (tag === "input" || tag === "select" || tag === "textarea") return n;
+      if (comboFrame(n)) return only(n) || n;
       if (attr(n, "role") === "combobox" || isEditable(n)) return n;
       if (tag === "button" && attr(n, "aria-haspopup") === "listbox") return n;
       const own = only(n);
@@ -65,7 +66,27 @@
       } catch (e) {
         return null;
       }
-      return found && found.length === 1 ? found[0] : null;
+      if (!found) return null;
+      const own = Array.prototype.filter.call(found, (x) => !comboFrame(x));
+      return own.length === 1 ? own[0] : null;
+    }
+    function comboFrame(el) {
+      if (!el || attr(el, "role") !== "combobox") return false;
+      const tag = (el.tagName || "").toLowerCase();
+      if (tag === "input" || tag === "textarea") return false;
+      try {
+        return !!el.querySelector('input:not([type="hidden"]), textarea');
+      } catch (e) {
+        return false;
+      }
+    }
+    function comboFrameOf(el) {
+      let n = el && el.parentElement;
+      for (let depth = 0; n && depth < 6; depth++, n = n.parentElement) {
+        if (comboFrame(n)) return n;
+        if (isFormLevel2(n)) break;
+      }
+      return null;
     }
     const LABEL_HELP_SEL = '.extra-information, [role="tooltip"], [class*="tooltip" i]';
     function labelText(node) {
@@ -130,12 +151,13 @@
         const lg = fs.querySelector("legend");
         if (lg) return txt(lg);
       }
-      return attr(el, "placeholder") || wrapperText(el);
+      return wrapperText(el) || attr(el, "placeholder");
     }
     const WRAPPER_DROP_SEL = 'input, select, textarea, button, [role="listbox"], [role="option"], [role="alert"], [aria-live], [class*="error" i], [class*="helper" i], [class*="hint" i]';
+    const WRAPPER_TEXT_LEVELS = 10;
     function wrapperText(el) {
       let n = el.parentElement;
-      for (let depth = 0; n && depth < 5; depth++, n = n.parentElement) {
+      for (let depth = 0; n && depth < WRAPPER_TEXT_LEVELS; depth++, n = n.parentElement) {
         if (only(n) !== el || isFormLevel2(n)) break;
         let clone = null;
         try {
@@ -293,11 +315,12 @@
           options: null
         };
       } else if (tag === "textarea" || tag === "input" || attr(el, "role") === "combobox") {
-        const cont = rsContainer(el);
+        const frame = tag === "input" ? comboFrameOf(el) : null;
+        const cont = rsContainer(el) || frame;
         const single = cont && cont.querySelector('[class*="singleValue"], [class*="single-value"], [class*="multiValue"], [class*="multi-value"]');
         const ph = cont && cont.querySelector('[class*="placeholder"]');
         const hidden = cont && cont.querySelector('input[type="hidden"][name]');
-        const isCombo = !!(single || ph || attr(el, "role") === "combobox" || attr(el, "aria-haspopup") === "listbox");
+        const isCombo = !!(single || ph || attr(el, "role") === "combobox" || attr(el, "aria-haspopup") === "listbox" || frame);
         if (isCombo && cont) {
           kind = "combobox";
           if (single) {
@@ -309,6 +332,8 @@
             const asked = [label, attr(el, "aria-label"), attr(el, "placeholder"), "No Selection"].map((s) => String(s || "").trim().toLowerCase());
             value = title && asked.indexOf(title.toLowerCase()) < 0 && !/…$/.test(title) ? title : "";
           } else if (String(el.value || "").trim() && attr(el, "aria-expanded") === "false" && attr(el, "role") === "combobox") {
+            value = String(el.value).trim();
+          } else if (frame && String(el.value || "").trim() && attr(frame, "aria-expanded") === "false") {
             value = String(el.value).trim();
           } else if (ph) {
             value = "";
@@ -390,6 +415,12 @@
       try {
         wide = el.closest('[data-automation-id^="formField"], label, [class*="field"], [class*="form-group"]');
       } catch (e) {
+      }
+      if (!wide) {
+        try {
+          wide = el.closest('[class*="MuiCheckbox-root"], [class*="MuiRadio-root"]');
+        } catch (e) {
+        }
       }
       return wide || el;
     }
@@ -578,6 +609,7 @@
         } catch (e) {
         }
         for (let i = 0; i < found.length; i++) {
+          if (comboFrame(found[i])) continue;
           if (!seen.has(found[i])) {
             seen.add(found[i]);
             els.push(found[i]);
@@ -2339,6 +2371,7 @@ what when where which who will with would you your now future
     const keyCounts = /* @__PURE__ */ new Map();
     const dateGroups = /* @__PURE__ */ new Map();
     const fields = (form.fields || []).concat(orphanFileInputs(form));
+    markCheckboxRuns(fields);
     for (const el of fields) {
       if (isListboxCompanion(el)) continue;
       if (isChoiceMirror(el)) continue;
@@ -2830,9 +2863,48 @@ what when where which who will with would you your now future
       if (!group.__tcvGroupId) {
         group.__tcvGroupId = `g${Math.random().toString(36).slice(2, 10)}`;
       }
-      return `grp:${kind}:${group.__tcvGroupId}`;
+      const run = kind === "checkbox" ? el.__tcvCheckboxRun || 0 : 0;
+      return `grp:${kind}:${group.__tcvGroupId}:${run}`;
     }
     return null;
+  }
+  var CHECKBOX_RUN_GAP_CHARS = 150;
+  function textBetween(a, b) {
+    const d = a.ownerDocument;
+    let root = a.parentElement;
+    while (root && !root.contains(b)) root = root.parentElement;
+    if (!root) return 0;
+    const view = d.defaultView || globalThis;
+    const walker = d.createTreeWalker(root, view.NodeFilter.SHOW_TEXT);
+    let total = 0;
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      if (!(a.compareDocumentPosition(n) & 4)) continue;
+      if (!(b.compareDocumentPosition(n) & 2)) break;
+      const parent = n.parentElement;
+      if (!parent || parent.closest("label, script, style, template")) continue;
+      total += n.nodeValue.replace(/\s+/g, " ").trim().length;
+      if (total > CHECKBOX_RUN_GAP_CHARS) return total;
+    }
+    return total;
+  }
+  function markCheckboxRuns(fields) {
+    const byGroup = /* @__PURE__ */ new Map();
+    for (const el of fields) {
+      if (!el || el.tagName !== "INPUT" || String(el.type).toLowerCase() !== "checkbox") continue;
+      if (el.getAttribute("name")) continue;
+      const group = el.closest('[role="radiogroup"], fieldset');
+      if (!group) continue;
+      if (!byGroup.has(group)) byGroup.set(group, []);
+      byGroup.get(group).push(el);
+    }
+    for (const boxes of byGroup.values()) {
+      boxes.sort((x, y) => x.compareDocumentPosition(y) & 4 ? -1 : 1);
+      let run = 0;
+      boxes.forEach((el, i) => {
+        if (i > 0 && textBetween(boxes[i - 1], el) > CHECKBOX_RUN_GAP_CHARS) run++;
+        el.__tcvCheckboxRun = run;
+      });
+    }
   }
   function groupLabel(members, p) {
     const el = members[0];
@@ -2991,7 +3063,7 @@ what when where which who will with would you your now future
     const out = [];
     for (const n of nodes) {
       if (isChosenValue(n) || isDisabledOption(n)) continue;
-      const t = (n.textContent || "").replace(/\s+/g, " ").trim();
+      const t = optionLabel(n);
       if (t && out.length < MAX_OPTIONS_READ) out.push(t);
     }
     return out;
@@ -3049,7 +3121,7 @@ what when where which who will with would you your now future
         const nodes = p.optionNodes(doc);
         for (const n of el ? ownOptions(doc, el, nodes) : nodes) {
           if (skip.has(n) || !isNodeVisible(n) || isChosenValue(n) || isDisabledOption(n)) continue;
-          const t = (n.textContent || "").replace(/\s+/g, " ").trim();
+          const t = optionLabel(n);
           if (t && out.length < MAX_OPTIONS_READ) out.push(t);
         }
         return out;
@@ -3185,6 +3257,13 @@ what when where which who will with would you your now future
     try {
       const target = el && el.isConnected ? el : globalThis.document.activeElement;
       if (!target) return;
+      if (inPopup(target)) {
+        const active = (target.ownerDocument || globalThis.document).activeElement;
+        if (active && active !== target.ownerDocument.body && typeof active.blur === "function" && (active === target || target.contains(active) || active.contains(target))) {
+          active.blur();
+        }
+        return;
+      }
       for (const type of ["keydown", "keyup"]) {
         target.dispatchEvent(new globalThis.KeyboardEvent(type, {
           key: "Escape",
@@ -3197,6 +3276,63 @@ what when where which who will with would you your now future
       }
     } catch (e) {
     }
+  }
+  var POPUP_SEL = 'dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"], [class*="MuiDialog-"], [class*="MuiModal-"]';
+  function inPopup(el) {
+    try {
+      return !!(el.closest && el.closest(POPUP_SEL));
+    } catch (e) {
+      return false;
+    }
+  }
+  var BLOCK_TAGS = /* @__PURE__ */ new Set([
+    "P",
+    "DIV",
+    "LI",
+    "BR",
+    "UL",
+    "OL",
+    "DL",
+    "DT",
+    "DD",
+    "TABLE",
+    "TR",
+    "TD",
+    "TH",
+    "H1",
+    "H2",
+    "H3",
+    "H4",
+    "H5",
+    "H6",
+    "SECTION",
+    "ARTICLE",
+    "HEADER",
+    "FOOTER",
+    "BLOCKQUOTE",
+    "PRE",
+    "HR",
+    "ADDRESS",
+    "FIGCAPTION"
+  ]);
+  function optionLabel(node) {
+    if (!node) return "";
+    const parts = [];
+    const walk = (n) => {
+      for (let c = n.firstChild; c; c = c.nextSibling) {
+        if (c.nodeType === 3) {
+          parts.push(c.nodeValue);
+          continue;
+        }
+        if (c.nodeType !== 1) continue;
+        const block = BLOCK_TAGS.has(String(c.tagName || "").toUpperCase());
+        if (block) parts.push(" ");
+        walk(c);
+        if (block) parts.push(" ");
+      }
+    };
+    walk(node);
+    return parts.join("").replace(/\s+/g, " ").trim();
   }
   function reprobe(row) {
     const p = probe();
@@ -3682,6 +3818,10 @@ Zimbabwe|Zimbabwean
       if (row.filled && !row.invalid && !additiveSkills && !replaceFormRead) {
         return done(d, SKIP, row.value, "", 0, "already filled in");
       }
+      if (ctx && ctx.agentRun && row.kind === "checkbox" && isMarketingOptIn(row)) {
+        d.noServer = true;
+        return done(d, SKIP, "", "", 0, "a marketing opt-in \u2014 the agent leaves these unticked");
+      }
       const namedField = entryAnswer(row, ctx) || leverSignatureDate(row, rows, bank) || highSchoolAnswer(row, ctx);
       if (namedField && namedField.unlisted) {
         d.block = namedField.entryText || d.block;
@@ -3912,7 +4052,7 @@ Zimbabwe|Zimbabwean
         d.askable = true;
         return row.required ? done(d, ASK, "", "", 0, "needs an answer written for this job") : done(d, SKIP, "", "", 0, "optional \u2014 no answer written yet");
       }
-      if (row.kind === "checkbox" && looksLikeTermsAgreement(row.label) && bank.accepts_employer_terms_and_privacy_policy === "Yes") {
+      if (row.kind === "checkbox" && looksLikeTermsAgreement(row.label) && !isMarketingOptIn(row) && bank.accepts_employer_terms_and_privacy_policy === "Yes") {
         const value = coerce("yes", row);
         if (value !== null) {
           return done(d, FILL, value, "profile", 0.95, "you allowed agreeing to employers' terms");
@@ -3939,8 +4079,13 @@ Zimbabwe|Zimbabwean
         const raw = entry.key === "middle_name" && /\binitial\b/i.test(row.label) ? String(storedValue).trim().charAt(0).toUpperCase() : storedValue;
         const shapes = candidatesFor(entry.key, raw, bank);
         d.candidates = shapes.length > 1 ? shapes : [];
+        const homeCity = String((bank || {}).address_city || "").trim();
+        if ((entry.key === "location" || entry.key === "address_city") && homeCity) d.place = { city: homeCity };
         if (entry.key === "degree" && (row.kind === "combobox" || row.kind === "select")) {
           d.readFirst = { key: "degree", stored: raw };
+        }
+        if (entry.key === "years_of_experience" && row.kind === "combobox") {
+          d.readFirst = { key: "years_of_experience", stored: raw };
         }
         if (entry.key === "top_skills" && row.multiPrompt) {
           const skills = splitSkills(raw);
@@ -4045,6 +4190,32 @@ Zimbabwe|Zimbabwean
   function looksLikeTermsAgreement(label) {
     const t = String(label == null ? "" : label);
     return TERMS_RE.test(t) && !OPT_IN_RE.test(t);
+  }
+  var BARE_AGREE_RE = /^[\s*]*(yes|i agree|agree|i accept|accept|i consent|consent|i do|ok(ay)?)[\s.!*]*$/i;
+  var MARKETING_ABOVE_RE = new RegExp(`${OPT_IN_RE.source}|\\bcompany news\\b`, "i");
+  var ABOVE_MIN_CHARS = 20;
+  var ABOVE_MAX_CHARS = 300;
+  function textAbove(el) {
+    let node = el;
+    for (let depth = 0; node && node.parentElement && depth < 5; depth++) {
+      let prev = node.previousElementSibling;
+      for (let hops = 0; prev && hops < 2; hops++, prev = prev.previousElementSibling) {
+        try {
+          if (prev.querySelector('input[type="checkbox"], input[type="radio"]')) return "";
+        } catch (_) {
+          return "";
+        }
+        const t = String(prev.textContent || "").replace(/\s+/g, " ").trim();
+        if (t.length >= ABOVE_MIN_CHARS) return t.slice(0, ABOVE_MAX_CHARS);
+      }
+      node = node.parentElement;
+    }
+    return "";
+  }
+  function isMarketingOptIn(row) {
+    const label = String(row && row.label || "");
+    if (OPT_IN_RE.test(label)) return true;
+    return BARE_AGREE_RE.test(label) && !!(row && row.el) && MARKETING_ABOVE_RE.test(textAbove(row.el));
   }
   function base(row) {
     return {
@@ -5277,6 +5448,10 @@ Zimbabwe|Zimbabwean
       return degreeOption(text, options) || (row.kind === "select" || row.wholeList ? highSchoolDiploma(text, options) : null);
     }
     if (row.candidateKey === "previous_employer") return previousEmployerOption(text, options);
+    if (row.candidateKey === "years_of_experience") {
+      const band = experienceBand(text, options);
+      if (band !== void 0) return band;
+    }
     const country = countryOf(text);
     if (country && countryShare(options) >= 0.5) {
       return countryOption(country, options) || (row.hints && row.hints.paged ? country : null);
@@ -5290,6 +5465,42 @@ Zimbabwe|Zimbabwean
     const match = bestCandidateMatch(candidates, bare, guard);
     if (match != null) return options[bare.indexOf(match)];
     return declineFallback(text, options);
+  }
+  function experienceBand(text, options) {
+    const m = String(text || "").match(/\d+(?:\.\d+)?/);
+    if (!m) return void 0;
+    const years = parseFloat(m[0]);
+    const bands = options.map((o) => ({ option: o, band: yearBand(o) })).filter((x) => x.band);
+    if (bands.length < 2) return void 0;
+    const holds = (b, y) => (b.loOpen ? y > b.lo : y >= b.lo) && (b.hiOpen ? y < b.hi : y <= b.hi);
+    for (const y of years === Math.floor(years) ? [years] : [years, Math.floor(years)]) {
+      const fits = bands.filter((x) => holds(x.band, y));
+      if (!fits.length) continue;
+      const starts = fits.find((x) => x.band.lo === y && !x.band.loOpen);
+      return (starts || fits[0]).option;
+    }
+    return null;
+  }
+  function yearBand(option) {
+    const o = String(option || "").toLowerCase();
+    if (/\bmonths?\b/.test(o) && !/\b(years?|yrs?)\b/.test(o)) {
+      const n2 = (o.match(/\d+(?:\.\d+)?/g) || []).map(Number);
+      if (!n2.length) return null;
+      return yearBand(o.replace(/\d+(?:\.\d+)?/g, (d) => String(Number(d) / 12)).replace(/months?/g, "years"));
+    }
+    if (/\bmonths?\b/.test(o)) return null;
+    const nums = (o.match(/\d+(?:\.\d+)?/g) || []).map(Number);
+    if (!nums.length) {
+      return /\b(fresher|no experience|none|entry[- ]level)\b/.test(o) ? { lo: 0, hi: 0 } : null;
+    }
+    if (nums.length > 2) return null;
+    if (nums.length === 2) return nums[0] <= nums[1] ? { lo: nums[0], hi: nums[1] } : null;
+    const n = nums[0];
+    if (/\b(more than|over|greater than)\b|>/.test(o)) return { lo: n, hi: Infinity, loOpen: true };
+    if (/\+|\b(above|or more|plus|at least|minimum)\b/.test(o)) return { lo: n, hi: Infinity };
+    if (/\b(less than|under|below|fewer than)\b|</.test(o)) return { lo: 0, hi: n, hiOpen: true };
+    if (/\b(up ?to|within|max(imum)?)\b/.test(o)) return { lo: 0, hi: n };
+    return { lo: n, hi: n };
   }
   function guardedKey(key) {
     return key === "race_ethnicity" || key === "citizenship_status" || key === "hispanic_latino" || !!EEO_GROUPS[key];
@@ -5780,10 +5991,13 @@ ${lines.join("\n")}`;
     const head = text.split(",")[0].trim();
     return head.length >= 2 ? head : text;
   }
-  async function commitCombobox(row, value, candidates, readFirst, drill) {
+  async function commitCombobox(row, value, candidates, readFirst, drill, place) {
     const el = row.el;
     if (!el) return false;
     const shapes = dedupe([value].concat(candidates || []));
+    const city = place && place.city && namesPlace(place.city, value) ? place.city : "";
+    const usable = (nodes) => city ? nodes.filter((n) => placeRowOk(city, shapes, optionLabel(n))) : nodes;
+    const offers = (nodes) => city ? nodes.some((n) => namesPlace(city, optionLabel(n))) : listOffersAny(shapes, nodes);
     const current2 = row.value || "";
     if (current2 && looksLikeDecline(value) && !looksLikeDecline(current2)) return true;
     const isButton = (el.tagName || "").toLowerCase() === "button";
@@ -5815,7 +6029,7 @@ ${lines.join("\n")}`;
             options = await waitForPromptResults(el, shapes, isSet);
             row.searchTrace.push(Object.assign(searchStep(query, input, el, options), { searchedWithEnter: true }));
             if (isSet()) return true;
-            if (options.length && listOffersAny(shapes, options)) break;
+            if (options.length && offers(options)) break;
             continue;
           }
           options = await waitForOptions2(el, TIMING.optionWaitMs);
@@ -5824,7 +6038,7 @@ ${lines.join("\n")}`;
             row.searchTrace.push(Object.assign(searchStep(query, input, el, options), { stillLoading: true }));
             break;
           }
-          if (!options.length || !listOffersAny(shapes, options)) {
+          if (!options.length || !offers(options)) {
             await typeText(input, query, 8);
             options = await waitForMatchingOptions(
               el,
@@ -5839,11 +6053,18 @@ ${lines.join("\n")}`;
             options = await waitForOptions2(el, TIMING.optionWaitMs);
           }
           row.searchTrace.push(searchStep(query, input, el, options));
-          if (options.length && listOffersAny(shapes, options)) break;
+          if (options.length && offers(options)) break;
+        }
+        if (city && !wdPrompt && !offers(options)) {
+          note("search", `"${city}" again, longer wait`);
+          await typeText(input, city, 8);
+          options = await waitForMatchingOptions(el, [city], TIMING.remoteSearchMs);
+          row.searchTrace.push(searchStep(city, input, el, options));
         }
       }
+      options = usable(options);
       if (readFirst) {
-        let labels = options.map((n) => (n.textContent || "").replace(/\s+/g, " ").trim());
+        let labels = options.map((n) => optionLabel(n));
         let pick = pickReadFirst(readFirst, labels, isButton);
         if (!pick && !isButton && isWorkdayPrompt(el)) {
           const found = await waitForReadFirstPick(el, readFirst, options, TIMING.optionWaitMs * 3);
@@ -5882,7 +6103,7 @@ ${lines.join("\n")}`;
         return settlesTo(row, [pick].concat(shapes));
       }
       for (const shape of options.length ? shapes : []) {
-        const before = options.map((n) => (n.textContent || "").replace(/\s+/g, " ").trim());
+        const before = options.map((n) => optionLabel(n));
         if (!await clickMatchingOption(el, shape, options)) continue;
         if (drill && isWorkdayPrompt(el)) {
           const drilled = await drillDown(row, el, shapes, drill, before);
@@ -5891,7 +6112,7 @@ ${lines.join("\n")}`;
         if (await settlesTo(row, shapes)) return true;
         break;
       }
-      if (!isButton && highlightedMatches(el, shapes)) {
+      if (!isButton && highlightedMatches(el, shapes, city)) {
         const input = typableInput(row) || el;
         fireKey(input, "keydown", "Enter");
         fireKey(input, "keyup", "Enter");
@@ -5937,7 +6158,7 @@ ${lines.join("\n")}`;
       }
       return null;
     };
-    const labelsOf = (rows2) => rows2.map((n) => (n.textContent || "").replace(/\s+/g, " ").trim());
+    const labelsOf = (rows2) => rows2.map((n) => optionLabel(n));
     let rows = [];
     try {
       scrollIntoView(button || row.el);
@@ -5988,7 +6209,7 @@ ${lines.join("\n")}`;
       }
       if (!readFirst) {
         for (const shape of shapes) {
-          const near = rows.filter((n) => sharesWord(shape, n.textContent));
+          const near = rows.filter((n) => sharesWord(shape, optionLabel(n)));
           if (!near.length || !await clickMatchingOption(row.el, shape, near)) continue;
           if (await settlesTo(row, labelsOf(near))) {
             const now2 = reprobe(row);
@@ -6036,7 +6257,7 @@ ${lines.join("\n")}`;
     }
   }
   function searchStep(query, input, el, options) {
-    note("results", `${(options || []).length} rows: ${(options || []).slice(0, 4).map((n) => (n.textContent || "").replace(/\s+/g, " ").trim()).join(" | ")}`);
+    note("results", `${(options || []).length} rows: ${(options || []).slice(0, 4).map((n) => optionLabel(n)).join(" | ")}`);
     const doc = el.ownerDocument || globalThis.document;
     let cells = 0;
     try {
@@ -6052,12 +6273,12 @@ ${lines.join("\n")}`;
       optionsMatched: (options || []).length,
       rowsOnPage: cells,
       rowsSkipped: (options || []).length ? void 0 : rowsRejected(doc),
-      firstOffered: (options || []).slice(0, 5).map((n) => (n.textContent || "").replace(/\s+/g, " ").trim())
+      firstOffered: (options || []).slice(0, 5).map((n) => optionLabel(n))
     };
   }
   function reportDropdownFailure(row, value, options) {
     try {
-      row.seenOptions = (options || []).map((n) => (n.textContent || "").replace(/\s+/g, " ").trim()).filter(Boolean).slice(0, 200);
+      row.seenOptions = (options || []).map((n) => optionLabel(n)).filter(Boolean).slice(0, 200);
     } catch (e) {
     }
     try {
@@ -6069,7 +6290,7 @@ ${lines.join("\n")}`;
       );
       console.log("wanted  :", value);
       console.log("control :", el && el.outerHTML ? el.outerHTML.slice(0, 400) : el);
-      console.log("options seen:", (options || []).map((n) => (n.textContent || "").replace(/\s+/g, " ").trim()).slice(0, 30));
+      console.log("options seen:", (options || []).map((n) => optionLabel(n)).slice(0, 30));
       console.log(
         "option markup (first):",
         options && options[0] && options[0].outerHTML ? options[0].outerHTML.slice(0, 400) : "(none)"
@@ -6237,7 +6458,7 @@ ${lines.join("\n")}`;
     let answeredAt = 0;
     for (; ; ) {
       const options = visibleOptionNodes2(doc, el);
-      const labels = options.map((n) => (n.textContent || "").replace(/\s+/g, " ").trim());
+      const labels = options.map((n) => optionLabel(n));
       const pick = options.length ? pickReadFirst(readFirst, labels) : null;
       if (pick) {
         noteWait("answer in the list", limit, startedAt, false);
@@ -6269,7 +6490,7 @@ ${lines.join("\n")}`;
       await sleep(100);
     }
   }
-  function highlightedMatches(el, shapes) {
+  function highlightedMatches(el, shapes, city) {
     const doc = el.ownerDocument || globalThis.document;
     let hl = null;
     const active = el.getAttribute && el.getAttribute("aria-activedescendant") || "";
@@ -6284,11 +6505,22 @@ ${lines.join("\n")}`;
       hl = visibleOptionNodes2(doc, el).find((n) => n.getAttribute("aria-selected") === "true" || /(^|[\s_-])(focused|highlighted|active|hover)($|[\s_-])/i.test(String(n.className || "")));
     }
     if (!hl) return false;
-    const text = (hl.textContent || "").replace(/\s+/g, " ").trim();
+    const text = optionLabel(hl);
+    if (city && !placeRowOk(city, shapes, text)) return false;
     return shapes.some((sh) => commitMatches(sh, text));
   }
+  function namesPlace(city, text) {
+    const want = normalizeOptionText(city).split(" ").filter(Boolean);
+    const got = new Set(normalizeOptionText(text).split(" ").filter(Boolean));
+    return want.length > 0 && want.every((w) => got.has(w));
+  }
+  function placeRowOk(city, shapes, label) {
+    if (namesPlace(city, label)) return true;
+    const row = normalizeOptionText(label);
+    return !!row && shapes.some((sh) => normalizeOptionText(sh) === row);
+  }
   function listOffersAny(shapes, nodes) {
-    const labels = nodes.map((n) => (n.textContent || "").replace(/\s+/g, " ").trim());
+    const labels = nodes.map((n) => optionLabel(n));
     return shapes.some((sh) => {
       if (isStrictCountry(sh, labels)) return !!countryOption(countryOf(sh), labels);
       return labels.some((t) => commitMatches(sh, t)) || !inPagedList(nodes) && bestOptionMatch(sh, labels) != null;
@@ -6303,7 +6535,7 @@ ${lines.join("\n")}`;
     return countryShare(labels) >= 0.5 || normalizeOptionText(value) !== normalizeOptionText(country);
   }
   async function clickMatchingOption(el, value, nodes) {
-    const labels = nodes.map((n) => (n.textContent || "").replace(/\s+/g, " ").trim());
+    const labels = nodes.map((n) => optionLabel(n));
     const want = normalizeOptionText(value);
     let idx = want ? labels.findIndex((t) => normalizeOptionText(t) === want) : -1;
     if (idx < 0 && isStrictCountry(value, labels)) {
@@ -6337,7 +6569,7 @@ ${lines.join("\n")}`;
     }
     if (workdayRow) {
       for (const d of node.querySelectorAll("*")) {
-        if ((d.textContent || "").replace(/\s+/g, " ").trim() === label) target = d;
+        if (optionLabel(d) === label) target = d;
       }
     }
     return target;
@@ -6351,7 +6583,7 @@ ${lines.join("\n")}`;
     const stale = opts && opts.staleSig || "";
     const STALE_TRUST_MS = 2500;
     const offers = (nodes) => {
-      const labels = nodes.map((n) => (n.textContent || "").replace(/\s+/g, " ").trim());
+      const labels = nodes.map((n) => optionLabel(n));
       if (stale && labels.join("\n") === stale && Date.now() - start < STALE_TRUST_MS) return false;
       return shapes.some((s) => pick(s, labels) >= 0);
     };
@@ -6395,7 +6627,7 @@ ${lines.join("\n")}`;
     const p = probe2();
     const box = p && p.workdayMultiselect && p.workdayMultiselect(typableInput(row) || row.el);
     if (!box) return [];
-    return Array.from(box.querySelectorAll('[data-automation-id="selectedItem"]')).map((n) => (n.textContent || "").replace(/\s+/g, " ").trim()).filter(Boolean);
+    return Array.from(box.querySelectorAll('[data-automation-id="selectedItem"]')).map((n) => optionLabel(n)).filter(Boolean);
   }
   function promptResultFor(want, labels) {
     const exact2 = normalizeOptionText(want);
@@ -6435,23 +6667,23 @@ ${lines.join("\n")}`;
     const pillWaitMs = Math.max(TIMING.commitWaitMs * 2, 300);
     const addOne = async (skill) => {
       note("search", `"${skill}"`);
-      const before = visibleOptionNodes2(el.ownerDocument || globalThis.document, el).map((n) => (n.textContent || "").replace(/\s+/g, " ").trim()).join("\n");
+      const before = visibleOptionNodes2(el.ownerDocument || globalThis.document, el).map((n) => optionLabel(n)).join("\n");
       writeSearch(skill);
       fireKey(input, "keydown", "Enter");
       fireKey(input, "keyup", "Enter");
       const options = await waitForPromptResults(el, [skill], null, { staleSig: before, pick: skillResultFor });
-      const labels = options.map((n) => (n.textContent || "").replace(/\s+/g, " ").trim());
+      const labels = options.map((n) => optionLabel(n));
       note("results", `${labels.length} rows`);
       const idx = skillResultFor(skill, labels);
       if (idx < 0) return "missing";
       const label = labels[idx];
       if (shown().includes(label)) return "already";
       await sleep(Math.max(TIMING.settleMs, 150));
-      const rowNow = () => visibleOptionNodes2(el.ownerDocument || globalThis.document, el).find((n) => (n.textContent || "").replace(/\s+/g, " ").trim() === label) || null;
+      const rowNow = () => visibleOptionNodes2(el.ownerDocument || globalThis.document, el).find((n) => optionLabel(n) === label) || null;
       const press2 = (node2) => {
         let target = node2;
         for (const d of node2.querySelectorAll("*")) {
-          if ((d.textContent || "").replace(/\s+/g, " ").trim() === label) target = d;
+          if (optionLabel(d) === label) target = d;
         }
         try {
           target.scrollIntoView({ block: "nearest" });
@@ -6531,16 +6763,16 @@ ${lines.join("\n")}`;
         return true;
       }
       const nodes = visibleOptionNodes2(doc, el);
-      const labels = nodes.map((n) => (n.textContent || "").replace(/\s+/g, " ").trim());
+      const labels = nodes.map((n) => optionLabel(n));
       if (labels.length && labels.some((l) => !was.has(l))) {
         const pick = citizenshipOption(drill, labels);
         if (pick) {
           await sleep(Math.max(TIMING.settleMs, 100));
           const fresh = visibleOptionNodes2(doc, el);
-          const node = fresh.find((n) => (n.textContent || "").replace(/\s+/g, " ").trim() === pick) || nodes[labels.indexOf(pick)];
+          const node = fresh.find((n) => optionLabel(n) === pick) || nodes[labels.indexOf(pick)];
           let target = node;
           for (const d of node.querySelectorAll("*")) {
-            if ((d.textContent || "").replace(/\s+/g, " ").trim() === pick) target = d;
+            if (optionLabel(d) === pick) target = d;
           }
           try {
             target.scrollIntoView({ block: "nearest" });
@@ -6581,7 +6813,7 @@ ${lines.join("\n")}`;
     const doc = el.ownerDocument || globalThis.document;
     const input = typableInput(row) || el;
     const listWaitMs = Math.max(TIMING.optionWaitMs * 2, 1e3);
-    const text = (n) => (n.textContent || "").replace(/\s+/g, " ").trim();
+    const text = (n) => optionLabel(n);
     const want = normalizeOptionText(leaf);
     const rowsNow = () => visibleOptionNodes2(doc, el);
     const leafRow = () => rowsNow().find((n) => normalizeOptionText(text(n)) === want) || null;
@@ -6958,7 +7190,14 @@ ${lines.join("\n")}`;
         }
         wrote = setSelect(row.el, value);
         if (!wrote && !hasRealOptions(row.el)) {
-          wrote = await commitCombobox(row, value, decision.candidates, decision.readFirst, decision.drill);
+          wrote = await commitCombobox(
+            row,
+            value,
+            decision.candidates,
+            decision.readFirst,
+            decision.drill,
+            decision.place
+          );
         }
         break;
       case "combobox":
@@ -6967,7 +7206,14 @@ ${lines.join("\n")}`;
           decision.hierarchy.leaf,
           decision.hierarchy.parents,
           decision.hierarchy.fallback
-        ) : await commitCombobox(row, value, decision.candidates, decision.readFirst, decision.drill);
+        ) : await commitCombobox(
+          row,
+          value,
+          decision.candidates,
+          decision.readFirst,
+          decision.drill,
+          decision.place
+        );
         break;
       case "radio":
       case "checkbox":
@@ -7980,6 +8226,7 @@ ${lines.join("\n")}`;
       if (!row || !row.required || seen.has(d.key)) continue;
       let reason = "";
       if (row.kind === "file") {
+        if (!row.el || !row.el.isConnected) continue;
         if (!hasUploadedFile(row.el)) reason = "needs a file";
       } else {
         const now2 = reprobe(row);
@@ -8822,6 +9069,7 @@ ${lines.join("\n")}`;
     decision.value = String(value == null ? "" : value);
     if (decision.readFirst) decision.readFirst = { key: "", stored: decision.value };
     decision.candidates = [];
+    decision.place = null;
     decision.drill = null;
     decision.hierarchy = null;
     const result = await applyDecision(decision);
@@ -9775,6 +10023,20 @@ ${lists.join("\n")}` : "");
     if (tag !== "input") return tag;
     return (el.getAttribute("type") || "text").toLowerCase();
   }
+  function fieldFilled(el) {
+    const type = fieldType(el);
+    if (type === "checkbox") return !!el.checked;
+    if (type === "radio") {
+      if (!el.name) return !!el.checked;
+      const root = el.form || el.ownerDocument;
+      return [...root.querySelectorAll('input[type="radio"]')].some((r) => r.name === el.name && r.checked);
+    }
+    if (type === "file") return !!(el.files && el.files.length);
+    return !!String(el.value || "").trim();
+  }
+  function fieldRequired(el) {
+    return !!(el.required || el.getAttribute("aria-required") === "true");
+  }
   var HEADING = 'h1, h2, h3, h4, h5, [role="heading"], legend';
   function formHeading(container) {
     const d = container.ownerDocument;
@@ -9861,9 +10123,12 @@ ${lists.join("\n")}` : "");
         fields: g.fields.slice(0, MAX_FORM_FIELDS).map((el) => ({
           label: clip(fieldLabel(el), 60),
           type: fieldType(el),
-          required: !!(el.required || el.getAttribute("aria-required") === "true")
+          required: fieldRequired(el),
+          filled: fieldFilled(el)
         })),
         fieldCount: g.fields.length,
+        // Over every field, not just the ones listed: whether anything required is left.
+        requiredEmpty: g.fields.filter((el) => fieldRequired(el) && !fieldFilled(el)).length,
         buttons,
         hasFile: has('input[type="file"]'),
         hasEmail: g.fields.some((el) => /email/i.test(`${el.type} ${el.name} ${el.getAttribute("autocomplete") || ""}`)),
@@ -9925,6 +10190,7 @@ ${lists.join("\n")}` : "");
       if (t && !headings.includes(t)) headings.push(t);
       if (headings.length >= MAX_HEADINGS) break;
     }
+    const busy = pageBusy(d, elements, forms);
     const password = visibleInputs(d, 'input[type="password"]').length > 0;
     const headingWords = headings.join(" ");
     const flags = {
@@ -9941,8 +10207,22 @@ ${lists.join("\n")}` : "");
       text: visibleText(d),
       elements,
       forms,
-      flags
+      flags,
+      busy
     };
+  }
+  var LOADING = '[aria-busy="true"], [role="progressbar"]:not([aria-valuenow]), [class*="spinner" i], [class*="loader" i], [class*="loading" i]';
+  function pageBusy(d, elements, forms) {
+    for (const el of d.querySelectorAll(LOADING)) {
+      if (el.closest(OWN_UI4) || el.closest('header, nav, footer, [role="banner"], [role="navigation"], [role="contentinfo"]')) continue;
+      if (isNodeVisible(el)) return "loading";
+    }
+    const next = elements.find((e) => e.disabled && NEXT_TEXT.test(e.text || ""));
+    if (!next) return "";
+    const own = forms.find((f) => f.id === next.form);
+    const scope = own ? [own] : forms.filter((f) => f.region === "main" || f.region === "");
+    if (!scope.length || !scope.every((f) => f.requiredEmpty === 0)) return "";
+    return scope.some((f) => f.fields.some((x) => x.filled)) ? "next_disabled" : "";
   }
   function formRoot(id) {
     const el = formRegistry.get(String(id));

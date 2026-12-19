@@ -25,8 +25,8 @@ const TAB_WAIT_MS = 6000;       // ... when it should have opened a tab
 const ADOPT_WINDOW_MS = 15000;  // a new tab this soon after our click is ours
 const PING_TRIES = 24;
 const PING_MS = 500;
-// Pages that draw after "loaded": read again until there is something to judge
-// and two reads agree, for up to LOAD_WAIT_MS. Then pause, and look again every
+// Pages that draw after "loaded": read again until there is something to judge,
+// two reads agree and the page is not busy, for up to LOAD_WAIT_MS. Then pause, and look again every
 // LOADING_RECHECK_MS for LOADING_WATCH_MS, carrying on by itself if it draws.
 // Tests shorten these through self.__TCV_AGENT_TIMING.
 const TIMING = Object.assign({
@@ -35,6 +35,10 @@ const TIMING = Object.assign({
   LOADING_RECHECK_MS: 3000,
   LOADING_WATCH_MS: 2 * 60 * 1000,
 }, (typeof self !== 'undefined' && self.__TCV_AGENT_TIMING) || {});
+
+// How many times a page that changed while the model read it is judged again
+// before the run pauses: each look is one more model call.
+const RELOOKS = 2;
 
 const key = tabId => `tcv_agent:${tabId}`;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -152,9 +156,14 @@ async function openInNewTab(run, url) {
 // ── waiting for a page to draw ─────────────────────────────────────────────
 
 /**
- * The page once it has drawn: something to judge (P.readable), and the same on
- * two reads in a row. Returns the snapshot, null if it never drew within
- * LOAD_WAIT_MS, or 'gone' if the run stopped or moved meanwhile.
+ * The page once it has drawn: something to judge (P.readable), the same on two
+ * reads in a row, and not busy (snap.busy: a spinner showing, or Next disabled
+ * over a form already answered — see snapshot.js pageBusy). A page frozen under
+ * a spinner reads the same twice; judged then, the model saw the step before.
+ * Returns the snapshot, null if it never drew within LOAD_WAIT_MS, or 'gone' if
+ * the run stopped or moved meanwhile. A page still busy at LOAD_WAIT_MS is
+ * judged as it is: the model then sees what holds it up, and a loading marker
+ * that never goes away costs one wait, not the run.
  */
 async function settled(tabId, first) {
   let snap = first;
@@ -162,7 +171,7 @@ async function settled(tabId, first) {
   const deadline = Date.now() + TIMING.LOAD_WAIT_MS;
   for (;;) {
     const fp = P.fingerprint(snap);
-    if (P.readable(snap) && fp === prevFp) return snap;
+    if (P.readable(snap) && fp === prevFp && !snap.busy) return snap;
     if (Date.now() >= deadline) return P.readable(snap) ? snap : null;
     prevFp = fp;
     await sleep(TIMING.READ_MS);
@@ -214,11 +223,12 @@ async function advance(tabId) {
     }
 
     // After a click: give the page time to react before deciding it didn't.
-    if (run.pending && run.pending.kind === 'click') {
+    const afterClick = !!(run.pending && run.pending.kind === 'click');
+    const expectTab = afterClick && !!run.pending.expectTab;
+    if (afterClick) {
       // A click expected to open a tab (the posting's Apply) gets its whole
       // window unless the tab is adopted first: LinkedIn redraws its own page
       // as it opens one, and deciding on that redraw meant pressing Apply twice.
-      const expectTab = !!run.pending.expectTab;
       const deadline = Date.now() + (expectTab ? TAB_WAIT_MS : CLICK_WAIT_MS);
       while ((expectTab || P.fingerprint(snap) === run.pending.fp) && Date.now() < deadline) {
         await sleep(700);
@@ -226,22 +236,33 @@ async function advance(tabId) {
         if (!fresh || fresh.status !== 'running') return;   // adopted by another tab, or stopped
         snap = (await snapshotOf(tabId)) || snap;
       }
-      run = (await load(tabId)) || run;
-      if (!run.pending) return;   // another event handled it meanwhile
-      const label = run.pending.label;
-      // No tab came: this Apply is not to be pressed again on this page. The
-      // model sees it in the history and picks what the page now offers.
-      if (expectTab) run.clicked[P.clickKey(P.fingerprint(snap), { text: label })] = 1;
-      const outcome = P.noteClickOutcome(run, snap);
-      run.pending = null;
-      if (outcome === 'stuck') { await pauseRun(run, P.MSG.stuck); return; }
-      if (outcome === 'same') P.record(run, 'note', `Nothing changed after “${label}”`, '', Date.now());
     }
 
     // Judge the page only once it has drawn. A blank page never goes to the
     // model: it can only say it sees nothing, and the run paused on that.
     const drawn = await settled(tabId, snap);
     if (drawn === 'gone') return;
+
+    // Whether the click moved the page is decided on the page as it settled,
+    // not as it stood when the click wait ran out. Abbott's Next shows a
+    // spinner over the old step for longer than CLICK_WAIT_MS: each slow step
+    // was counted as "nothing changed" though the next step then loaded and
+    // was filled, and two of them paused the run as stuck on pages that had
+    // moved on (Dec 2026). settled() waits out the spinner (snap.busy).
+    if (afterClick) {
+      run = (await load(tabId)) || run;
+      if (!run.pending) return;   // another event handled it meanwhile
+      const judged = drawn || snap;
+      const label = run.pending.label;
+      // No tab came: this Apply is not to be pressed again on this page. The
+      // model sees it in the history and picks what the page now offers.
+      if (expectTab) run.clicked[P.clickKey(P.fingerprint(judged), { text: label })] = 1;
+      const outcome = P.noteClickOutcome(run, judged);
+      run.pending = null;
+      if (outcome === 'stuck') { await pauseRun(run, P.MSG.stuck); return; }
+      if (outcome === 'same') P.record(run, 'note', `Nothing changed after “${label}”`, '', Date.now());
+    }
+
     if (!drawn) {
       await pauseRun(run, P.MSG.loading, { kind: 'loading' });
       schedule(tabId, TIMING.LOADING_RECHECK_MS);
@@ -255,10 +276,26 @@ async function advance(tabId) {
     }
 
     let move = P.decide(run, snap, Date.now());
-    if (move.type === 'ask_model') {
+    for (let look = 0; move.type === 'ask_model'; look++) {
       await render(run, { message: 'Reading the page…' });
       const res = await askModel(run, snap);
       move = res.error ? { type: 'pause', message: res.error } : P.fromModel(run, snap, res.data);
+      if (res.error || move.type !== 'pause' || look >= RELOOKS) break;
+      // About to stop and ask the person. A page still drawing when it was read
+      // looks like nothing to do: Abbott's posting showed only its careers shell
+      // (top bar, talent community, footer) for a moment, the model answered "no
+      // application link", and the run paused with APPLY NOW on screen (Dec
+      // 2026). If the page has changed since, it is judged again instead.
+      const now = await load(tabId);
+      if (!now || now.status !== 'running') return;
+      const fresh = await snapshotOf(tabId);
+      if (!fresh || !P.pageChanged(snap, fresh)) break;
+      const redrawn = await settled(tabId, fresh);
+      if (redrawn === 'gone') return;
+      if (!redrawn) break;
+      snap = redrawn;
+      P.record(run, 'note', 'The page changed while it was being read — looking again', '', Date.now());
+      move = P.decide(run, snap, Date.now());
     }
     await execute(run, snap, move);
   } finally {
@@ -351,8 +388,12 @@ function elementForServer(e) {
 function formForServer(f) {
   return {
     id: f.id, region: f.region || '', heading: f.heading || '', text: f.text || '',
-    fields: (f.fields || []).slice(0, 12).map(x => ({ label: x.label || '', type: x.type || '', required: !!x.required })),
+    fields: (f.fields || []).slice(0, 12).map(x => ({
+      label: x.label || '', type: x.type || '', required: !!x.required,
+      filled: typeof x.filled === 'boolean' ? x.filled : null })),
     fieldCount: f.fieldCount || 0, buttons: (f.buttons || []).slice(0, 6),
+    // Unknown (an embedded frame's form) is null, never 0: "nothing left" would be a guess.
+    requiredEmpty: typeof f.requiredEmpty === 'number' ? f.requiredEmpty : null,
     hasFile: !!f.hasFile, hasEmail: !!f.hasEmail, hasPassword: !!f.hasPassword,
     passwordEmpty: !!f.passwordEmpty,
     framed: !!f.framed, pipeline: !!f.pipeline,
