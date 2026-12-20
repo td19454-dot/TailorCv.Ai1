@@ -260,6 +260,65 @@ def test_prompt_names_the_new_goal_and_labels():
     assert "FORM'S LAST BUTTON" in line, line   # labelled for the model; sanitize refuses it
 
 
+# Abbott (Phenom), step "Consent": both boxes ticked, Continue pressed, and the
+# model paused again — it was never told a box was ticked.
+ABBOTT_CONSENT = dict(
+    url="https://jobs.abbott/us/en/apply?jobSeqNo=X&step=1&stepname=Consent",
+    elements=[{"id": "e1", "tag": "button", "text": "Next", "form": "f1"}],
+    forms=[{"id": "f1", "region": "main", "heading": "Consent", "fieldCount": 5, "requiredEmpty": 0,
+            "fields": [
+                {"label": "Yes, I have read and agree to the processing of my personal information",
+                 "type": "checkbox", "required": True, "filled": True},
+                {"label": "Accept: Consent for AI-Assisted Screening", "type": "checkbox", "filled": True},
+                {"label": "I agree", "type": "checkbox", "filled": False},
+                {"label": "Email", "type": "email", "required": True, "filled": True},
+                {"label": "Middle name", "type": "text", "filled": False},
+            ]}],
+    filledPages=0,
+)
+
+
+def test_each_fields_state_is_shown_never_its_value():
+    prompt = ea.build_prompt(payload(**ABBOTT_CONSENT))
+    line = next(l for l in prompt.splitlines() if l.startswith("f1 |"))
+    assert "agree to the processing of my personal  [checkbox, required, ticked]" in line, line
+    assert "AI-Assisted Screening [checkbox, ticked]" in line, line
+    assert "I agree [checkbox, not ticked]" in line, line
+    assert "Email [email, required, filled]" in line and "Middle name [text, empty]" in line, line
+    assert "every required field answered" in line, line
+    p = dict(ABBOTT_CONSENT)
+    p["forms"] = [dict(ABBOTT_CONSENT["forms"][0], requiredEmpty=2)]
+    line = next(l for l in ea.build_prompt(payload(**p)).splitlines() if l.startswith("f1 |"))
+    assert "2 required field(s) still empty" in line, line
+
+
+def test_an_older_extension_reports_no_state_and_none_is_invented():
+    prompt = ea.build_prompt(payload())
+    f2 = next(l for l in prompt.splitlines() if l.startswith("f2 |"))
+    assert "First name [text, required]" in f2, f2
+    assert "required field" not in f2 and "ticked" not in f2 and "empty" not in f2, f2
+
+
+def test_prompt_fills_consents_and_moves_on_when_answered():
+    # Line breaks are layout, not wording.
+    prompt = " ".join(ea.build_prompt(payload(**ABBOTT_CONSENT)).split())
+    assert "A page of consents is part of the application" in prompt
+    assert "leaves marketing ones" in prompt
+    assert "checkbox is NEVER a reason to wait" in prompt
+    assert "When every required field is answered, move on" in prompt
+
+
+def test_prompt_fills_the_email_that_gets_a_code_and_waits_only_for_the_code():
+    # Abbott's Email verification (Dec 2026): an empty Email box and Get OTP.
+    # One run filled it; another paused, "I'm not certain which address to use".
+    prompt = " ".join(ea.build_prompt(payload()).split())
+    assert "already knows the candidate's name, email address" in prompt
+    assert "never a reason to wait or to ask which one to use" in prompt
+    assert "The box asking for the email or phone to send the code to is part of the application" in prompt
+    assert "Only typing the code that arrives is the candidate's" in prompt
+    assert "(never entering their email to get one)" in prompt
+
+
 def test_rate_limit():
     uid = -12345
     ea._calls.pop(uid, None)
@@ -320,6 +379,10 @@ tests = [
     test_the_applications_submit_is_never_a_finish,
     test_a_profile_alone_never_reaches_done,
     test_prompt_names_the_new_goal_and_labels,
+    test_each_fields_state_is_shown_never_its_value,
+    test_an_older_extension_reports_no_state_and_none_is_invented,
+    test_prompt_fills_consents_and_moves_on_when_answered,
+    test_prompt_fills_the_email_that_gets_a_code_and_waits_only_for_the_code,
     test_rate_limit,
     test_no_session_is_401_before_any_model_call,
 ]

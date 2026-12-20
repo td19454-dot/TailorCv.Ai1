@@ -207,6 +207,9 @@ class AgentFormField(BaseModel):
     label: str = Field(default="", max_length=120)
     type: str = Field(default="", max_length=20)
     required: bool = False
+    # Whether it holds an answer (a box ticked, a choice made) — never the value.
+    # None: not reported (an older extension, an embedded frame).
+    filled: bool | None = None
 
 
 class AgentFormGroup(BaseModel):
@@ -218,6 +221,8 @@ class AgentFormGroup(BaseModel):
     text: str = Field(default="", max_length=400)
     fields: list[AgentFormField] = Field(default_factory=list, max_length=12)
     fieldCount: int = Field(default=0, ge=0, le=2000)
+    # Required fields still without an answer, over the whole form. None: unknown.
+    requiredEmpty: int | None = Field(default=None, ge=0, le=2000)
     buttons: list[str] = Field(default_factory=list, max_length=6)
     hasFile: bool = False
     hasEmail: bool = False

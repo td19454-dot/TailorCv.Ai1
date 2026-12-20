@@ -5665,6 +5665,283 @@ test('Phenom: with no model answer on the page, auto-apply\'s forced pass choose
   });
 });
 
+// IDfy's application (Dec 2026): "Autofill with Resume" reads the resume into
+// the form, and the page copies the file into the required Upload Resume, whose
+// box it then swaps for a chip — the name cut short with no ".pdf", and a ✕.
+const IDFY_FORM = `<form id="apply"><h2>Candidate's Personal Information</h2>
+ <div class="MuiBox-root-13 jss744"><p>AUTOFILL APPLICATION</p><p>Import resume to auto-fill the data</p>
+  <div class="MuiBox-root-13 jss748"><div><label for="af">Autofill with Resume</label><input id="af" type="file" style="display: none"></div></div></div>
+ <div class="form-group"><label for="fn">First Name*</label><input id="fn" required></div>
+ <div class="form-group"><label for="ln">Last Name*</label><input id="ln" required></div>
+ <div class="form-group"><label for="em">Email*</label><input id="em" type="email" required></div>
+ <div class="form-group" id="upload-box"><label for="up">Upload Resume *</label><input id="up" type="file" required style="display: none"></div>
+ <button type="button">Next</button></form>`;
+const IDFY_CHIP = `<label>Upload Resume *</label><div class="MuiBox-root-13 jss1032"><div class="jss553" style="display: inline-flex;">
+ <div class="MuiBox-root-13 jss1033"><span class="MuiTypography-root-119 MuiTypography-noWrap-138">Ada_Lovelace_...</span></div></div>
+ <svg id="deleteButton" aria-hidden="true" viewBox="0 0 24 24"><path d="M19 6.4"></path></svg></div>`;
+
+test('IDfy: an Upload Resume the page swapped for its chip is not "needs a file"', async () => {
+  await withForm(IDFY_FORM, {}, async (env) => {
+    const doc = env.document;
+    // The page copies the resume from its autofill into Upload Resume.
+    doc.getElementById('af').addEventListener('change', () => {
+      doc.getElementById('upload-box').innerHTML = IDFY_CHIP;
+    });
+    const result = await run_.runAutofill(CTX, null);
+    ok(!doc.getElementById('up'), 'the page took the Upload Resume box away');
+    ok(result.decisions.some(d => d.row && d.row.kind === 'file' && /Upload Resume/.test(d.label)),
+       'the run still holds the Upload Resume it saw first');
+    deepEq(run_.pageBlockers(result.decisions).map(b => `${b.label} — ${b.reason}`), []);
+  });
+});
+
+test('IDfy: an Upload Resume still on the page and empty is still "needs a file"', async () => {
+  await withForm(IDFY_FORM, {}, async (env) => {
+    const result = await run_.runAutofill(CTX, null);
+    ok(env.document.getElementById('up').isConnected);
+    deepEq(run_.pageBlockers(result.decisions).map(b => b.reason), ['needs a file']);
+  });
+});
+
+// IDfy's privacy box (TurboHire, Dec 2026): a Material UI checkbox — the real
+// input at opacity 0 over the drawn icon, in a MuiCheckbox-root frame, no
+// <label>, its sentence beside it with a "*" for required. Next stays disabled
+// until it is ticked.
+const IDFY_BOX = (sentence) => `<form id="apply"><h2>Candidate's Personal Information</h2>
+ <div class="form-group"><label for="fn">First Name*</label><input id="fn" required></div>
+ <div class="form-group"><label for="em">Email*</label><input id="em" type="email" required></div>
+ <div class="MuiBox-root-13 jss778"><span class="MuiTypography-root-119">Privacy Policy</span><hr></div>
+ <div class="MuiBox-root-13 jss944">
+  <span class="MuiButtonBase-root-961 MuiIconButton-root-953 jss949 MuiCheckbox-root-945 MuiCheckbox-colorPrimary-947">
+   <span class="MuiIconButton-label-960"><input id="privacy" type="checkbox" class="PrivateSwitchBase-input-948"
+     style="position: absolute; opacity: 0; width: 100%; height: 100%;">
+    <svg class="MuiSvgIcon-root-223" aria-hidden="true" viewBox="0 0 24 24"><path d="M19 5"></path></svg></span></span>
+  <p class="MuiTypography-root-119">${sentence}</p></div>
+ <button type="button" disabled>Next</button></form>`;
+const IDFY_PRIVACY = "I have read and understood TurboHire's  <a href=\"#\">Privacy Policy</a>* and IDfy's <a href=\"#\">Privacy Policy</a>*";
+const agentCtx = () => Object.assign({}, CTX, { agentRun: true,
+  answerBank: Object.assign({}, BANK, { accepts_employer_terms_and_privacy_policy: 'No' }) });
+
+test('IDfy: a Material UI privacy box is a field, labelled by its sentence, required by its "*"', async () => {
+  await withForm(IDFY_BOX(IDFY_PRIVACY), {}, async () => {
+    const box = d.describeFields(d.findForm()).find(r => r.kind === 'checkbox');
+    ok(box, 'the box is among the fields, not taken for hidden');
+    eq(box.label, "I have read and understood TurboHire's Privacy Policy* and IDfy's Privacy Policy*");
+    eq(box.required, true);
+  });
+});
+
+test('IDfy: an agent fill ticks the required privacy box', async () => {
+  await withForm(IDFY_BOX(IDFY_PRIVACY), {}, async (env) => {
+    const result = await run_.runAutofill(agentCtx(), null);
+    ok(env.document.getElementById('privacy').checked, 'ticked');
+    eq(run_.pageBlockers(result.decisions).length, 0);
+  });
+});
+
+test('IDfy layout with a marketing sentence: an agent fill never ticks it', async () => {
+  await withForm(IDFY_BOX('Send me job alerts and updates about future openings*'), {}, async (env) => {
+    await run_.runAutofill(agentCtx(), null);
+    notOk(env.document.getElementById('privacy').checked, 'left unticked');
+  });
+});
+
+// IDfy's Questions step (TurboHire, Dec 2026): each question's name in its own
+// block ("1. Total Experience*"), the answer a Material UI v4 Autocomplete
+// (role="combobox" on the frame, not the input) or a plain box whose
+// placeholder is an example answer. Every name read as '' / "mui-41490" / the
+// placeholder, nothing counted as required, and the agent called it the end.
+const muiQuestion = (n, name, id) => `<div class="MuiBox-root-1080 jss12${n}5"><div class="MuiBox-root-1080 jss12${n}6">
+ <div class="MuiBox-root-1080 jss12${n}7"><div class="MuiBox-root-1080 jss12${n}8"><span class="MuiTypography-root-1170">${n}. </span><span class="MuiTypography-root-1170">${name}</span><sup>*</sup></div></div>
+ <fieldset class="MuiFormControl-root-1229"><div class="MuiBox-root-1080 jss1240"><div class="MuiBox-root-1080 jss1241">
+  <div class="MuiAutocomplete-root-1242 MuiAutocomplete-hasPopupIcon-1246" role="combobox" aria-expanded="false" id="${id}-frame">
+   <div class="MuiBox-root-1296 jss1297 undefined   jss1290"><div class="MuiBox-root-1296 jss1298"></div><div class="MuiBox-root-1296 jss1299">
+    <div class="MuiInputBase-root-1300 MuiAutocomplete-inputRoot-1248 MuiInputBase-fullWidth-1307 MuiInputBase-formControl-1301 MuiInputBase-adornedEnd-1303">
+     <input aria-invalid="false" autocomplete="none" type="text" class="MuiInputBase-input-1308 MuiAutocomplete-input-1249" aria-autocomplete="both" value="" id="${id}">
+     <div class="MuiAutocomplete-endAdornment-1251"><button class="MuiButtonBase-root-1323 MuiIconButton-root-1315 MuiAutocomplete-popupIndicator-1254" tabindex="-1" type="button" aria-label="Open" title="Open"><span class="MuiIconButton-label-1322"><svg width="14" height="14"></svg></span></button></div>
+ </div></div></div></div></div></div></fieldset></div></div>`;
+const IDFY_QUESTIONS = `<form id="apply"><h2>Questions</h2>
+ ${muiQuestion(1, 'Total Experience', 'mui-41490')}
+ <div class="MuiBox-root-1080 jss1324"><div class="MuiBox-root-1080 jss1325"><div class="MuiBox-root-1080 jss1326"><div class="MuiBox-root-1080 jss1327"><span class="MuiTypography-root-1170">2. </span><span class="MuiTypography-root-1170">Current CTC ( in INR )</span><sup>*</sup><span class="MuiTypography-root-1170 MuiTypography-caption-1173"><div><p>Please enter the value in Full, e.g - 3500000</p></div></span></div></div>
+  <div class="MuiBox-root-1080 jss1328"><div class="MuiBox-root-1080 jss1360 undefined   jss1354"><div class="MuiBox-root-1080 jss1361"></div><div class="MuiBox-root-1080 jss1362"><div class="MuiInputBase-root-1363 MuiInputBase-fullWidth-1370"><input id="ctc" aria-invalid="false" autocomplete="new-password" placeholder="Please enter the value in Full, e.g - 3500000" type="number" min="0" class="MuiInputBase-input-1371" value=""></div></div></div></div></div></div>
+ ${muiQuestion(3, 'Notice Period (in Days)', 'mui-55184')}
+ <button type="button">Submit</button></form>`;
+const EXPERIENCE_BANDS = ['0-1 Years', '1-3 Years', '3-5 Years', '5+ Years'];
+
+/** Material UI v4's Autocomplete, as far as a pick needs: typing or pressing
+ *  the input opens a portal list; a clicked option goes into the input and
+ *  the frame closes. */
+function muiAutocomplete(doc, id, options) {
+  const input = doc.getElementById(id);
+  const frame = doc.getElementById(`${id}-frame`);
+  const close = () => { const ul = doc.getElementById(`${id}-list`); if (ul) ul.remove(); frame.setAttribute('aria-expanded', 'false'); };
+  const open = () => {
+    close();
+    frame.setAttribute('aria-expanded', 'true');
+    const ul = doc.createElement('ul');
+    ul.id = `${id}-list`;
+    ul.setAttribute('role', 'listbox');
+    const typed = String(input.value || '').toLowerCase();
+    for (const text of options.filter(o => !typed || o.toLowerCase().includes(typed))) {
+      const li = doc.createElement('li');
+      li.setAttribute('role', 'option');
+      li.textContent = text;
+      li.addEventListener('click', () => { input.value = text; close(); });
+      ul.appendChild(li);
+    }
+    doc.body.appendChild(ul);
+  };
+  input.addEventListener('mousedown', open);
+  input.addEventListener('input', open);
+}
+
+test('IDfy questions: each is read by its own name and "*", a Material UI dropdown is one dropdown', async () => {
+  await withForm(IDFY_QUESTIONS, {}, async () => {
+    const rows = d.describeFields(d.findForm());
+    deepEq(rows.map(r => [r.label, r.kind, r.required]), [
+      ['1. Total Experience*', 'combobox', true],
+      ['2. Current CTC ( in INR )*Please enter the value in Full, e.g - 3500000', 'text', true],
+      ['3. Notice Period (in Days)*', 'combobox', true],
+    ]);
+  });
+});
+
+test('IDfy questions: the notice period is picked from the Material UI list, not typed', async () => {
+  await withForm(IDFY_QUESTIONS, {}, async (env) => {
+    muiAutocomplete(env.document, 'mui-55184', ['Immediate', '15', '30', '60', '90']);
+    const ctx = Object.assign({}, CTX, { answerBank: Object.assign({}, BANK, { notice_period: '30' }) });
+    const result = await run_.runAutofill(ctx, null);
+    eq(env.document.getElementById('mui-55184').value, '30');
+    eq(env.document.getElementById('mui-55184-frame').getAttribute('aria-expanded'), 'false', 'picked, list closed');
+    eq(byLabel(result.decisions, '3. Notice Period').outcome, 'ok');
+  });
+});
+
+// "2" typed into this list filters every band away. Opened and read whole,
+// the band holding 2 years is clicked.
+test('IDfy questions: 2 years of experience picks the "1-3 Years" band', async () => {
+  await withForm(IDFY_QUESTIONS, {}, async (env) => {
+    muiAutocomplete(env.document, 'mui-41490', EXPERIENCE_BANDS);
+    const ctx = Object.assign({}, CTX, { answerBank: Object.assign({}, BANK, { years_of_experience: '2' }) });
+    const result = await run_.runAutofill(ctx, null);
+    eq(env.document.getElementById('mui-41490').value, '1-3 Years');
+    eq(env.document.getElementById('mui-41490-frame').getAttribute('aria-expanded'), 'false', 'picked, list closed');
+    eq(byLabel(result.decisions, '1. Total Experience').outcome, 'ok');
+  });
+});
+
+// The real page: those questions in a Material UI Dialog over the job page,
+// which closes on Escape. The dropdown writer's Escape closed the whole
+// application and left the job page (IDfy, Dec 2026).
+const IDFY_IN_DIALOG = `<div class="MuiDialog-root" role="presentation" id="dlg"><div class="MuiDialog-container-704">
+ <div class="MuiPaper-root-48 MuiDialog-paper-705 MuiDialog-paperScrollPaper-706" role="dialog">${IDFY_QUESTIONS}</div></div></div>`;
+
+test('IDfy questions in a popup: the dropdowns are filled and the popup stays open', async () => {
+  await withForm(IDFY_IN_DIALOG, {}, async (env) => {
+    const dlg = env.document.getElementById('dlg');
+    let escapes = 0;
+    dlg.addEventListener('keydown', (e) => { if (e.key === 'Escape') { escapes++; dlg.remove(); } });
+    muiAutocomplete(env.document, 'mui-41490', EXPERIENCE_BANDS);
+    muiAutocomplete(env.document, 'mui-55184', ['Immediate', '15', '30', '60', '90']);
+    const ctx = Object.assign({}, CTX, { answerBank: Object.assign({}, BANK,
+      { years_of_experience: '2', notice_period: '30' }) });
+    const result = await run_.runAutofill(ctx, null);
+    eq(escapes, 0, 'no Escape reached the popup');
+    ok(dlg.isConnected, 'the application is still open');
+    eq(env.document.getElementById('mui-41490').value, '1-3 Years');
+    eq(env.document.getElementById('mui-55184').value, '30');
+    eq(byLabel(result.decisions, '3. Notice Period').outcome, 'ok');
+  });
+});
+
+// IDfy's Current Location: Material UI's Google Places box. A row is the city
+// in two inline pieces (the typed part bold) and its region on a line of its
+// own: <span>Kolkat</span><span>a</span><p>West Bengal, India</p>. Read as
+// "KolkataWest Bengal, India", no word check matched, and after a slow first
+// search the "West Bengal" results gave "Sankari" by nearest spelling (Dec 2026).
+const IDFY_LOCATION = `<form id="apply"><h2>Questions</h2>${muiQuestion(4, 'Current Location', 'loc')}
+ <label for="nat">5. Nationality*</label><input id="nat" type="text" required>
+ <button type="button">Submit</button></form>`;
+const PLACES = {
+  kolkata: [['Kolkata', 'West Bengal, India'], ['Ward Number 69', 'West Bengal, India']],
+  'west bengal': [['Ramchandrapur', 'West Bengal, India'], ['Aurangabad', 'West Bengal, India'],
+                  ['Sankari', 'West Bengal, India'], ['Rajgram', 'West Bengal, India']],
+  india: [['India', ''], ['Indiana', 'USA']],
+};
+
+/** The places box: the rows for what is typed, `delay` ms after the last
+ *  keystroke — or, while the service is still starting (`coldMs` from the first
+ *  keystroke), only once it has started. Returns the rows clicked. */
+function placesBox(doc, id, { places = PLACES, coldMs = 0, delay = 150 } = {}) {
+  const input = doc.getElementById(id);
+  const frame = doc.getElementById(`${id}-frame`);
+  const picked = [];
+  let warmAt = 0, timer = null;
+  const close = () => { const ul = doc.getElementById(`${id}-list`); if (ul) ul.remove(); frame.setAttribute('aria-expanded', 'false'); };
+  const render = () => {
+    close();
+    const typed = String(input.value || '').trim().toLowerCase();
+    const key = Object.keys(places).find(k => typed && k.startsWith(typed) && typed.length >= 3);
+    if (!key) return;
+    frame.setAttribute('aria-expanded', 'true');
+    const ul = doc.createElement('ul');
+    ul.id = `${id}-list`;
+    ul.setAttribute('role', 'listbox');
+    places[key].forEach(([name, region], i) => {
+      const li = doc.createElement('li');
+      li.setAttribute('role', 'option');
+      li.id = `google-map-demo-option-${i}`;
+      const cut = Math.max(1, Math.min(typed.length, name.length) - 1);
+      li.innerHTML = `<div class="MuiGrid-container"><div class="MuiGrid-item"><svg></svg></div><div class="MuiGrid-item">`
+        + `<span style="font-weight: 700;">${name.slice(0, cut)}</span><span style="font-weight: 400;">${name.slice(cut)}</span>`
+        + (region ? `<p class="MuiTypography-body2">${region}</p>` : '') + `</div></div>`;
+      li.addEventListener('click', () => { picked.push(name); input.value = region ? `${name}, ${region}` : name; close(); });
+      ul.appendChild(li);
+    });
+    doc.body.appendChild(ul);
+  };
+  input.addEventListener('input', () => {
+    if (!warmAt) warmAt = Date.now() + coldMs;
+    clearTimeout(timer);
+    timer = setTimeout(render, Math.max(delay, warmAt - Date.now()));
+  });
+  return picked;
+}
+
+test('a two-line row reads with a space between its lines, never inside a highlighted word', async () => {
+  await withForm('<ul role="listbox"><li id="r" role="option"><div><div><span style="font-weight:700">Kolkat</span><span>a</span><p>West Bengal, India</p></div></div></li></ul>', {}, async (env) => {
+    eq(d.optionLabel(env.document.getElementById('r')), 'Kolkata West Bengal, India');
+  });
+});
+
+test('IDfy location: Kolkata is picked from the places list', async () => {
+  await withForm(IDFY_LOCATION, {}, async (env) => {
+    placesBox(env.document, 'loc');
+    const result = await run_.runAutofill(CTX, null);
+    eq(env.document.getElementById('loc').value, 'Kolkata, West Bengal, India');
+    eq(byLabel(result.decisions, '4. Current Location').outcome, 'ok');
+  });
+});
+
+test('IDfy location: a slow first search still ends on Kolkata, never another town of the state', async () => {
+  await withForm(IDFY_LOCATION, {}, async (env) => {
+    const picked = placesBox(env.document, 'loc', { coldMs: 1500 });
+    await run_.runAutofill(CTX, null);
+    deepEq(picked, ['Kolkata']);
+    eq(env.document.getElementById('loc').value, 'Kolkata, West Bengal, India');
+  });
+});
+
+test('IDfy location: with no Kolkata row anywhere, nothing is picked', async () => {
+  await withForm(IDFY_LOCATION, {}, async (env) => {
+    const places = { 'west bengal': PLACES['west bengal'], india: PLACES.india };
+    const picked = placesBox(env.document, 'loc', { places });
+    await run_.runAutofill(CTX, null);
+    deepEq(picked, [], 'no town of the state, and not the country, for a known city');
+    notOk(/Sankari|Ramchandrapur|Aurangabad|Rajgram|India/.test(env.document.getElementById('loc').value));
+  });
+});
+
 test('a real <select> is never typed into when no option matches; a fake one still is', async () => {
   await withForm(ABBOTT_FORM(), {}, async (env) => {
     const el = abbottDegree(env);
@@ -5695,6 +5972,90 @@ test('pause reasons: an empty box the form flags needs an answer; a filled one i
     deepEq(run_.pageBlockers(result.decisions).map(b => b.reason), ['needs an answer']);
     el.value = '6';
     deepEq(run_.pageBlockers(result.decisions).map(b => b.reason), ['the form rejected this']);
+  });
+});
+
+// Abbott (Phenom), step "Consent", as captured (Dec 2026), its terms shortened.
+// One fieldset ("You are applying for -") wraps the whole step; its three
+// unnamed checkboxes each sit under their own block of terms.
+const TERMS = 'I agree that the Abbott Company posting the position may use my personal data, such as name, '
+  + 'address and work history, collected on this site for recruitment purposes only, in accordance with this privacy policy.';
+const ABBOTT_CONSENT = `<form class="rjsf" novalidate=""><div class="form-group field field-object is-valid">
+ <fieldset id="" aria-labelledby="__title"><legend id="__title" role="heading">You are applying for -</legend>
+ <div class="row no-gutter form-fields">
+  <div class="col-md-12"><div class="form-group field field-string privacy-policy-content"><div><div class="markdown">
+   <p>Privacy Policy and Terms and Conditions</p><p>${TERMS}</p><p>${TERMS}</p></div></div></div></div>
+  <div class="col-md-12"><div class="form-group field field-boolean privacy-one"><div class="checkbox"><label>
+   <input type="checkbox" aria-describedby="privacyOne" id="privacyOne" class="checkbox-control" required="" aria-required="true" value="">
+   <span class="required">*</span><span><p>Yes, I have read and agree to the processing of my personal information as described above.</p></span>
+  </label></div></div></div>
+  <div class="col-md-12"><div class="form-group field field-object ai-object"><fieldset id="contentObject" aria-labelledby="contentObject__title">
+   <legend id="contentObject__title" role="heading">contentObject</legend><div class="markdown"><p>AI Applicant Consent Language</p>
+   <p>By selecting the checkbox labeled Consent for AI-Assisted Screening, you voluntarily consent to the use of artificial
+   intelligence technologies by the applicable Abbott entity recruiting for this position as part of the recruitment and selection process.</p></div>
+  </fieldset></div></div>
+  <div class="col-md-12"><div class="form-group field field-boolean ai-context"><div class="checkbox"><label>
+   <input type="checkbox" aria-describedby="contextAI" id="contextAI" class="checkbox-control" aria-required="false" value="">
+   <span>Accept: Consent for AI-Assisted Screening</span></label></div></div></div>
+  <div class="col-md-12"><div class="form-group field field-object ai-object"><fieldset id="marketcontentObject" aria-labelledby="marketcontentObject__title">
+   <legend id="marketcontentObject__title" role="heading">marketcontentObject</legend><div class="markdown"><p>By checking the box below,
+   I agree to receive text messages, WhatsApp and/or emails from Abbott for general job opportunities and company news. I understand these
+   messages may be generated using an automatic telephone dialing system. Consent is voluntary.</p></div></fieldset></div></div>
+  <div class="col-md-12"><div class="form-group field field-boolean sms-optin"><div class="checkbox"><label>
+   <input type="checkbox" aria-describedby="marketingConsent" id="marketingConsent" class="checkbox-control" aria-required="false" value="">
+   <span>I agree</span></label></div></div></div>
+ </div></fieldset></div>
+ <div class="navigation Consent-step"><button type="submit" class="btn btn-navigate btn-next" id="next" aria-label="Next">Next</button></div>
+</form>`;
+
+test('Abbott consent: three boxes under their own terms are three questions, not one "You are applying for -"', async () => {
+  await withForm(ABBOTT_CONSENT, {}, async (env) => {
+    const rows = d.describeFields({ root: env.document.querySelector('form'),
+      fields: [...env.document.querySelectorAll('input[type="checkbox"]')] });
+    eq(rows.length, 3, rows.map(r => r.label).join(' | '));
+    ok(/I have read and agree to the processing/.test(rows[0].label), rows[0].label);
+    ok(rows[0].required, 'the privacy agreement is required');
+    eq(rows[1].label, 'Accept: Consent for AI-Assisted Screening');
+    eq(rows[2].label, 'I agree');
+    notOk(rows.some(r => /You are applying for/.test(r.label)), 'no field takes the page heading as its question');
+  });
+});
+
+test('Abbott consent, agent fill: the required box and the AI-screening consent are ticked, the text-message opt-in never', async () => {
+  const asked = [];
+  await withForm(ABBOTT_CONSENT, {
+    // The fill AI's consent rule: "yes" to a consent box.
+    answerFor: (f) => { asked.push(f.label); return f.kind === 'checkbox' ? 'yes' : undefined; },
+  }, async (env) => {
+    d.useFormRoot(env.document.querySelector('form'));
+    try {
+      // The terms permission off, as by default: the agent's own rule ticks it.
+      const ctx = Object.assign({}, CTX, { agentRun: true,
+        answerBank: Object.assign({}, BANK, { accepts_employer_terms_and_privacy_policy: 'No' }) });
+      const result = await run_.runAutofill(ctx, null);
+      const box = id => env.document.getElementById(id).checked;
+      ok(box('privacyOne'), 'the required privacy agreement is ticked');
+      ok(box('contextAI'), 'the AI-screening consent is ticked');
+      notOk(box('marketingConsent'), 'the text-message opt-in is left alone');
+      deepEq(asked, ['Accept: Consent for AI-Assisted Screening'], 'only the AI-screening consent needed the model');
+      eq(run_.pageBlockers(result.decisions).length, 0, 'nothing left holding the page up');
+    } finally {
+      d.useFormRoot(null);
+    }
+  });
+});
+
+test('checkboxes side by side in a fieldset are still one question with options', async () => {
+  await withForm(`<form id="apply"><input aria-label="First name"><input aria-label="Email" type="email">
+    <fieldset><legend>Which languages do you speak?</legend>
+      <label><input type="checkbox" value="en"> English</label>
+      <label><input type="checkbox" value="hi"> Hindi</label>
+      <label><input type="checkbox" value="bn"> Bengali</label></fieldset></form>`, {}, async (env) => {
+    const rows = d.describeFields({ root: env.document.querySelector('form'),
+      fields: [...env.document.querySelectorAll('input[type="checkbox"]')] });
+    eq(rows.length, 1);
+    eq(rows[0].label, 'Which languages do you speak?');
+    eq(rows[0].options.length, 3);
   });
 });
 

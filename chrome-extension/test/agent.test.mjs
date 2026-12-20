@@ -244,7 +244,7 @@ test('snapshot: each form is described by its words, fields and buttons (Abbott)
   const f = snap.forms[0];
   eq(f.id, 'f1');
   eq(f.heading, 'Stay up to date with Abbott');
-  deepEq(f.fields, [{ label: 'Email address', type: 'email', required: true }]);
+  deepEq(f.fields, [{ label: 'Email address', type: 'email', required: true, filled: false }]);
   ok(f.hasEmail && !f.hasFile && !f.hasPassword);
   ok(f.pipeline, 'the form autofill would have filled is marked');
   const submit = snap.elements.find(e => e.text === 'Submit');
@@ -634,6 +634,82 @@ test('click: a finish is refused outside its form, for application words, and on
   snap = snapshot(footer);
   eq(click(snap.elements[0].id, { finishForm: snap.elements[0].form }).refused, 'submit', 'an ATS submit id');
   eq(clicks, 0);
+});
+
+
+test('snapshot: each field says whether it is answered, never what the answer is (Abbott consent)', () => {
+  const doc = page(`<main><form><h2>Consent</h2>
+      <label><input type="checkbox" id="c1" required> Yes, I agree to the processing of my personal information</label>
+      <label><input type="checkbox" id="c2"> Accept: Consent for AI-Assisted Screening</label>
+      <label><input type="radio" name="sms" value="y"> Yes</label><label><input type="radio" name="sms" value="n"> No</label>
+      <input aria-label="Email" type="email" required id="em">
+      <select aria-label="Country" id="co"><option value=""></option><option value="IN">India</option></select>
+      <button>Next</button></form></main>`,
+  'https://jobs.abbott/us/en/apply?step=1&stepname=Consent');
+  let f = snapshot(doc).forms[0];
+  deepEq(f.fields.map(x => x.filled), [false, false, false, false, false, false]);
+  eq(f.requiredEmpty, 2);
+  doc.getElementById('c1').checked = true;
+  doc.getElementById('c2').checked = true;
+  doc.querySelector('input[value="n"]').checked = true;
+  doc.getElementById('em').value = 'person@example.com';
+  doc.getElementById('co').value = 'IN';
+  f = snapshot(doc).forms[0];
+  deepEq(f.fields.map(x => x.filled), [true, true, true, true, true, true], 'a radio group counts as answered');
+  eq(f.requiredEmpty, 0);
+  notOk(JSON.stringify(f).includes('person@example.com'), 'no value leaves the page');
+});
+
+// Abbott's own Next (capture, Dec 2026), disabled as the page has it for a few
+// seconds after a step changes.
+const ABBOTT_NEXT = '<div class="navigation"><button type="button" class="btn btn-navigate btn-prev" id="previous">Previous</button>'
+  + '<button type="submit" class="btn btn-navigate btn-next" id="next" aria-label="Next" DISABLED>Next</button></div>';
+const ABBOTT_INFO = (next) => `<main><form>
+    <label for="fn">First Name</label><input id="fn" required aria-required="true">
+    <label for="co">Country / Territory</label><select id="co" required><option value="">Please Select</option><option value="IN">India</option></select>
+    <label for="gpa">Overall Result (GPA)</label><input id="gpa">
+    ${next}</form></main>`;
+const URL_INFO = 'https://www.jobs.abbott/us/en/apply?step=1&stepname=personalInformation';
+
+test('snapshot: Next disabled over a form already answered is busy — Abbott enables it by itself', () => {
+  const doc = page(ABBOTT_INFO(ABBOTT_NEXT), URL_INFO);
+  doc.getElementById('fn').value = 'Asha';
+  doc.getElementById('co').value = 'IN';
+  eq(snapshot(doc).busy, 'next_disabled');
+  doc.getElementById('next').disabled = false;
+  eq(snapshot(doc).busy, '', 'enabled: the page is ready to judge');
+});
+
+test('snapshot: Next disabled over required fields still empty is not busy — the model fills them', () => {
+  const doc = page(ABBOTT_INFO(ABBOTT_NEXT), URL_INFO);
+  eq(snapshot(doc).busy, '', 'a fresh page: nothing filled');
+  doc.getElementById('fn').value = 'Asha';
+  eq(snapshot(doc).busy, '', 'Country is required and still "Please Select"');
+});
+
+test('snapshot: Next disabled on a form with nothing filled and nothing marked required is not busy', () => {
+  const doc = page(`<main><form><label for="a">Anything</label><input id="a">${ABBOTT_NEXT}</form></main>`, URL_INFO);
+  eq(snapshot(doc).busy, '');
+});
+
+test('snapshot: a spinner over the old step is busy; gone, the page is read (Abbott, Email verification → Consent)', () => {
+  const doc = page(`<main><div class="spinner-wrapper"><div class="ph-spinner"></div></div>
+      <form><label for="em">Email</label><input id="em" type="email" value="a@b.co"><button disabled>Get OTP</button></form></main>`,
+    'https://www.jobs.abbott/us/en/apply?step=1&stepname=Consent');
+  eq(snapshot(doc).busy, 'loading');
+  doc.querySelector('.spinner-wrapper').remove();
+  eq(snapshot(doc).busy, '');
+});
+
+test('snapshot: loading markers that are hidden, in the header, ours, or a step counter are not busy', () => {
+  const doc = page(`<header><div class="loader"></div></header>
+      <main><div class="loading-overlay" style="display:none"></div>
+        <div role="progressbar" aria-valuenow="2" aria-valuemax="6">Step 2 of 6</div>
+        <form><label for="a">Name</label><input id="a"><button>Next</button></form></main>
+      <div id="tailorcv-sidebar"><div class="spinner"></div></div>`, URL_INFO);
+  eq(snapshot(doc).busy, '');
+  doc.querySelector('[role="progressbar"]').removeAttribute('aria-valuenow');
+  eq(snapshot(doc).busy, 'loading', 'a progress bar with no value only spins');
 });
 
 await run('agent');

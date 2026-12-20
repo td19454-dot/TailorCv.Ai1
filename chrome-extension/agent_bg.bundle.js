@@ -77,6 +77,13 @@
     const els = (snap && snap.elements || []).slice(0, 15).map((e) => e.text || e.aria).join("/");
     return hash(`${urlNoHash(snap && snap.url)}|${snap && snap.step || ""}|${els}`);
   }
+  function pageChanged(a, b) {
+    if (!a || !b) return false;
+    if (fingerprint(a) !== fingerprint(b)) return true;
+    if ((a.headings || []).join("|") !== (b.headings || []).join("|")) return true;
+    const forms = (s) => (s.forms || []).map((f) => `${f.id}:${f.fieldCount || 0}`).join("|");
+    return forms(a) !== forms(b);
+  }
   function stepKey(snap) {
     let path = "";
     try {
@@ -215,6 +222,7 @@
     LOADING_RECHECK_MS: 3e3,
     LOADING_WATCH_MS: 2 * 60 * 1e3
   }, typeof self !== "undefined" && self.__TCV_AGENT_TIMING || {});
+  var RELOOKS = 2;
   var key = (tabId) => `tcv_agent:${tabId}`;
   var sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   async function load(tabId) {
@@ -326,7 +334,7 @@
     const deadline = Date.now() + TIMING.LOAD_WAIT_MS;
     for (; ; ) {
       const fp = fingerprint(snap);
-      if (readable(snap) && fp === prevFp) return snap;
+      if (readable(snap) && fp === prevFp && !snap.busy) return snap;
       if (Date.now() >= deadline) return readable(snap) ? snap : null;
       prevFp = fp;
       await sleep(TIMING.READ_MS);
@@ -369,8 +377,9 @@
         await pauseRun(run, MSG.unsure);
         return;
       }
-      if (run.pending && run.pending.kind === "click") {
-        const expectTab = !!run.pending.expectTab;
+      const afterClick = !!(run.pending && run.pending.kind === "click");
+      const expectTab = afterClick && !!run.pending.expectTab;
+      if (afterClick) {
         const deadline = Date.now() + (expectTab ? TAB_WAIT_MS : CLICK_WAIT_MS);
         while ((expectTab || fingerprint(snap) === run.pending.fp) && Date.now() < deadline) {
           await sleep(700);
@@ -378,11 +387,16 @@
           if (!fresh || fresh.status !== "running") return;
           snap = await snapshotOf(tabId) || snap;
         }
+      }
+      const drawn = await settled(tabId, snap);
+      if (drawn === "gone") return;
+      if (afterClick) {
         run = await load(tabId) || run;
         if (!run.pending) return;
+        const judged = drawn || snap;
         const label = run.pending.label;
-        if (expectTab) run.clicked[clickKey(fingerprint(snap), { text: label })] = 1;
-        const outcome = noteClickOutcome(run, snap);
+        if (expectTab) run.clicked[clickKey(fingerprint(judged), { text: label })] = 1;
+        const outcome = noteClickOutcome(run, judged);
         run.pending = null;
         if (outcome === "stuck") {
           await pauseRun(run, MSG.stuck);
@@ -390,8 +404,6 @@
         }
         if (outcome === "same") record(run, "note", `Nothing changed after \u201C${label}\u201D`, "", Date.now());
       }
-      const drawn = await settled(tabId, snap);
-      if (drawn === "gone") return;
       if (!drawn) {
         await pauseRun(run, MSG.loading, { kind: "loading" });
         schedule(tabId, TIMING.LOADING_RECHECK_MS);
@@ -403,10 +415,21 @@
         run.clearGate = false;
       }
       let move = decide(run, snap, Date.now());
-      if (move.type === "ask_model") {
+      for (let look = 0; move.type === "ask_model"; look++) {
         await render(run, { message: "Reading the page\u2026" });
         const res = await askModel(run, snap);
         move = res.error ? { type: "pause", message: res.error } : fromModel(run, snap, res.data);
+        if (res.error || move.type !== "pause" || look >= RELOOKS) break;
+        const now = await load(tabId);
+        if (!now || now.status !== "running") return;
+        const fresh = await snapshotOf(tabId);
+        if (!fresh || !pageChanged(snap, fresh)) break;
+        const redrawn = await settled(tabId, fresh);
+        if (redrawn === "gone") return;
+        if (!redrawn) break;
+        snap = redrawn;
+        record(run, "note", "The page changed while it was being read \u2014 looking again", "", Date.now());
+        move = decide(run, snap, Date.now());
       }
       await execute(run, snap, move);
     } finally {
@@ -519,9 +542,16 @@
       region: f.region || "",
       heading: f.heading || "",
       text: f.text || "",
-      fields: (f.fields || []).slice(0, 12).map((x) => ({ label: x.label || "", type: x.type || "", required: !!x.required })),
+      fields: (f.fields || []).slice(0, 12).map((x) => ({
+        label: x.label || "",
+        type: x.type || "",
+        required: !!x.required,
+        filled: typeof x.filled === "boolean" ? x.filled : null
+      })),
       fieldCount: f.fieldCount || 0,
       buttons: (f.buttons || []).slice(0, 6),
+      // Unknown (an embedded frame's form) is null, never 0: "nothing left" would be a guess.
+      requiredEmpty: typeof f.requiredEmpty === "number" ? f.requiredEmpty : null,
       hasFile: !!f.hasFile,
       hasEmail: !!f.hasEmail,
       hasPassword: !!f.hasPassword,

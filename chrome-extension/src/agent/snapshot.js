@@ -173,6 +173,28 @@ function fieldType(el) {
   return (el.getAttribute('type') || 'text').toLowerCase();
 }
 
+/**
+ * Whether a field holds an answer: a box ticked, a choice made, words typed.
+ * Only that yes or no goes to the model, never the value. Without it the model
+ * could not tell a ticked consent from an empty one, and paused on Abbott's
+ * Consent page after every Continue, with both boxes already ticked.
+ */
+function fieldFilled(el) {
+  const type = fieldType(el);
+  if (type === 'checkbox') return !!el.checked;
+  if (type === 'radio') {
+    if (!el.name) return !!el.checked;
+    const root = el.form || el.ownerDocument;
+    return [...root.querySelectorAll('input[type="radio"]')].some(r => r.name === el.name && r.checked);
+  }
+  if (type === 'file') return !!(el.files && el.files.length);
+  return !!String(el.value || '').trim();
+}
+
+function fieldRequired(el) {
+  return !!(el.required || el.getAttribute('aria-required') === 'true');
+}
+
 const HEADING = 'h1, h2, h3, h4, h5, [role="heading"], legend';
 
 /** What the form calls itself, or the heading just above it. */
@@ -273,9 +295,12 @@ function describeForms(d, rows, pipelineRoot) {
       fields: g.fields.slice(0, MAX_FORM_FIELDS).map(el => ({
         label: clip(fieldLabel(el), 60),
         type: fieldType(el),
-        required: !!(el.required || el.getAttribute('aria-required') === 'true'),
+        required: fieldRequired(el),
+        filled: fieldFilled(el),
       })),
       fieldCount: g.fields.length,
+      // Over every field, not just the ones listed: whether anything required is left.
+      requiredEmpty: g.fields.filter(el => fieldRequired(el) && !fieldFilled(el)).length,
       buttons,
       hasFile: has('input[type="file"]'),
       hasEmail: g.fields.some(el => /email/i.test(`${el.type} ${el.name} ${el.getAttribute('autocomplete') || ''}`)),
@@ -347,6 +372,8 @@ export function snapshot(doc, opts) {
     if (headings.length >= MAX_HEADINGS) break;
   }
 
+  const busy = pageBusy(d, elements, forms);
+
   const password = visibleInputs(d, 'input[type="password"]').length > 0;
   const headingWords = headings.join(' ');
   const flags = {
@@ -365,7 +392,43 @@ export function snapshot(doc, opts) {
     elements,
     forms,
     flags,
+    busy,
   };
+}
+
+// A loading indicator: a spinner, a loader, a busy region, or a progress bar
+// with no value (one that only spins, unlike a "step 2 of 6" bar).
+const LOADING = '[aria-busy="true"], [role="progressbar"]:not([aria-valuenow]), '
+  + '[class*="spinner" i], [class*="loader" i], [class*="loading" i]';
+
+/**
+ * Whether the page is still busy, so not yet the page to judge: 'loading',
+ * 'next_disabled', or ''. The background worker waits while this is set (up to
+ * its load wait) before the model sees the page.
+ *
+ * - 'loading': a loading indicator is drawn in the page's content. Between two
+ *   steps Abbott's apply page (Phenom) leaves the old step on screen under a
+ *   spinner; read then, the model saw Email verification on the Consent step
+ *   and paused, "stuck on email verification" (Dec 2026).
+ * - 'next_disabled': the Next / Continue is disabled though every required
+ *   field of its form is answered and something is filled. Abbott disables Next
+ *   for a few seconds after a step changes and enables it by itself; read
+ *   inside that window, the model answered "The Next button is disabled even
+ *   though all required fields appear filled" and the run paused on every step
+ *   (Dec 2026). A page whose required fields are still empty is not busy: the
+ *   model fills it.
+ */
+function pageBusy(d, elements, forms) {
+  for (const el of d.querySelectorAll(LOADING)) {
+    if (el.closest(OWN_UI) || el.closest('header, nav, footer, [role="banner"], [role="navigation"], [role="contentinfo"]')) continue;
+    if (isNodeVisible(el)) return 'loading';
+  }
+  const next = elements.find(e => e.disabled && NEXT_TEXT.test(e.text || ''));
+  if (!next) return '';
+  const own = forms.find(f => f.id === next.form);
+  const scope = own ? [own] : forms.filter(f => f.region === 'main' || f.region === '');
+  if (!scope.length || !scope.every(f => f.requiredEmpty === 0)) return '';
+  return scope.some(f => f.fields.some(x => x.filled)) ? 'next_disabled' : '';
 }
 
 /** The container behind a form id from the last snapshot, or null. */

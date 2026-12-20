@@ -888,6 +888,7 @@ export function describeFields(form) {
   const dateGroups = new Map();  // date wrapper -> its row
 
   const fields = (form.fields || []).concat(orphanFileInputs(form));
+  markCheckboxRuns(fields);
   for (const el of fields) {
     // Workday's value store behind a <button> dropdown, not a question of its own.
     if (isListboxCompanion(el)) continue;
@@ -1493,10 +1494,66 @@ function groupIdentity(el, d, kind) {
     if (!group.__tcvGroupId) {
       group.__tcvGroupId = `g${Math.random().toString(36).slice(2, 10)}`;
     }
-    return `grp:${kind}:${group.__tcvGroupId}`;
+    // Unnamed checkboxes with a paragraph between them are separate questions
+    // (see markCheckboxRuns), each its own run within the fieldset.
+    const run = kind === 'checkbox' ? (el.__tcvCheckboxRun || 0) : 0;
+    return `grp:${kind}:${group.__tcvGroupId}:${run}`;
   }
   void d;
   return null;
+}
+
+// Text between two checkboxes beyond this, outside any label, is a paragraph of
+// its own: the boxes answer different things.
+const CHECKBOX_RUN_GAP_CHARS = 150;
+
+/** Characters of page text strictly between `a` and `b`, not counting label text. */
+function textBetween(a, b) {
+  const d = a.ownerDocument;
+  let root = a.parentElement;
+  while (root && !root.contains(b)) root = root.parentElement;
+  if (!root) return 0;
+  const view = d.defaultView || globalThis;
+  const walker = d.createTreeWalker(root, view.NodeFilter.SHOW_TEXT);
+  let total = 0;
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    if (!(a.compareDocumentPosition(n) & 4)) continue;          // not after a
+    if (!(b.compareDocumentPosition(n) & 2)) break;             // past b
+    const parent = n.parentElement;
+    if (!parent || parent.closest('label, script, style, template')) continue;
+    total += n.nodeValue.replace(/\s+/g, ' ').trim().length;
+    if (total > CHECKBOX_RUN_GAP_CHARS) return total;
+  }
+  return total;
+}
+
+/**
+ * Splits a fieldset's unnamed checkboxes into runs: boxes side by side are the
+ * options of one question ("Languages: ☐ English ☐ Hindi"), boxes with a
+ * paragraph between them are separate questions. Abbott's Consent step (Phenom)
+ * wraps the whole page in one fieldset headed "You are applying for -": its
+ * privacy agreement, AI-screening consent and text-message opt-in, each under
+ * its own block of terms, were read as ONE required question with three
+ * options, and the model picked one of them — never the required box.
+ */
+function markCheckboxRuns(fields) {
+  const byGroup = new Map();
+  for (const el of fields) {
+    if (!el || el.tagName !== 'INPUT' || String(el.type).toLowerCase() !== 'checkbox') continue;
+    if (el.getAttribute('name')) continue;
+    const group = el.closest('[role="radiogroup"], fieldset');
+    if (!group) continue;
+    if (!byGroup.has(group)) byGroup.set(group, []);
+    byGroup.get(group).push(el);
+  }
+  for (const boxes of byGroup.values()) {
+    boxes.sort((x, y) => (x.compareDocumentPosition(y) & 4 ? -1 : 1));
+    let run = 0;
+    boxes.forEach((el, i) => {
+      if (i > 0 && textBetween(boxes[i - 1], el) > CHECKBOX_RUN_GAP_CHARS) run++;
+      el.__tcvCheckboxRun = run;
+    });
+  }
 }
 
 /**
@@ -1736,7 +1793,7 @@ function optionLabelsIn(node) {
   const out = [];
   for (const n of nodes) {
     if (isChosenValue(n) || isDisabledOption(n)) continue;
-    const t = (n.textContent || '').replace(/\s+/g, ' ').trim();
+    const t = optionLabel(n);
     if (t && out.length < MAX_OPTIONS_READ) out.push(t);
   }
   return out;
@@ -1808,7 +1865,7 @@ function waitForOptions(stale, timeout, el) {
       const nodes = p.optionNodes(doc);
       for (const n of el ? ownOptions(doc, el, nodes) : nodes) {
         if (skip.has(n) || !isNodeVisible(n) || isChosenValue(n) || isDisabledOption(n)) continue;
-        const t = (n.textContent || '').replace(/\s+/g, ' ').trim();
+        const t = optionLabel(n);
         if (t && out.length < MAX_OPTIONS_READ) out.push(t);
       }
       return out;
@@ -1951,17 +2008,70 @@ function readDateParts(row) {
            parts };
 }
 
-/** Escape, unconditionally — cheap, idempotent, never worth failing on. */
+/**
+ * Close whatever list is open — cheap, idempotent, never worth failing on.
+ *
+ * Escape, except inside a popup: there Escape closes the popup itself, and
+ * IDfy's whole application (a Material UI Dialog over the job page) vanished at
+ * the first dropdown, leaving the job page (Dec 2026). Inside one the focus
+ * leaves the field instead, which closes its list just the same.
+ */
 export function dismissListbox(el) {
   try {
     const target = el && el.isConnected ? el : globalThis.document.activeElement;
     if (!target) return;
+    if (inPopup(target)) {
+      const active = (target.ownerDocument || globalThis.document).activeElement;
+      if (active && active !== target.ownerDocument.body && typeof active.blur === 'function'
+          && (active === target || target.contains(active) || active.contains(target))) {
+        active.blur();
+      }
+      return;
+    }
     for (const type of ['keydown', 'keyup']) {
       target.dispatchEvent(new globalThis.KeyboardEvent(type, {
         key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true,
       }));
     }
   } catch (e) { /* best effort by design */ }
+}
+
+const POPUP_SEL = 'dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"], '
+  + '[class*="MuiDialog-"], [class*="MuiModal-"]';
+
+/** Inside a modal popup, which Escape would close. */
+function inPopup(el) {
+  try { return !!(el.closest && el.closest(POPUP_SEL)); } catch (e) { return false; }
+}
+
+/**
+ * An option row's text as it reads on screen: a space where a new block starts.
+ *
+ * IDfy's location rows are <span>Kolkat</span><span>a</span><p>West Bengal,
+ * India</p>, and textContent ran them together as "KolkataWest Bengal, India",
+ * so no whole-word check matched any row and the nearest spelling picked
+ * "Sankari" for Kolkata (Dec 2026). Inline pieces stay joined: the bold
+ * "Kolkat" is the part typed, not a word of its own.
+ */
+const BLOCK_TAGS = new Set(['P', 'DIV', 'LI', 'BR', 'UL', 'OL', 'DL', 'DT', 'DD', 'TABLE', 'TR', 'TD', 'TH',
+  'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'SECTION', 'ARTICLE', 'HEADER', 'FOOTER', 'BLOCKQUOTE', 'PRE', 'HR',
+  'ADDRESS', 'FIGCAPTION']);
+
+export function optionLabel(node) {
+  if (!node) return '';
+  const parts = [];
+  const walk = (n) => {
+    for (let c = n.firstChild; c; c = c.nextSibling) {
+      if (c.nodeType === 3) { parts.push(c.nodeValue); continue; }
+      if (c.nodeType !== 1) continue;
+      const block = BLOCK_TAGS.has(String(c.tagName || '').toUpperCase());
+      if (block) parts.push(' ');
+      walk(c);
+      if (block) parts.push(' ');
+    }
+  };
+  walk(node);
+  return parts.join('').replace(/\s+/g, ' ').trim();
 }
 
 /** Re-describe one row in place, after a write or a re-render. */

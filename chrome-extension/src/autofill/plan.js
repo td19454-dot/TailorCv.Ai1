@@ -178,6 +178,15 @@ export function decide(rows, ctx, server, state) {
       return done(d, SKIP, row.value, '', 0, 'already filled in');
     }
 
+    // The apply agent ticks the consents an application needs (the model's
+    // consent rule, and the required-terms rule below) and never a marketing
+    // opt-in: texts, WhatsApp, newsletters, job alerts (the person's choice,
+    // Dec 2026). Not sent to the model, whose rule is to say yes to these.
+    if (ctx && ctx.agentRun && row.kind === 'checkbox' && isMarketingOptIn(row)) {
+      d.noServer = true;
+      return done(d, SKIP, '', '', 0, 'a marketing opt-in — the agent leaves these unticked');
+    }
+
     // Fields known by name: Keka's and Phenom's Experience and Education rows,
     // from that row's own entry, and the date on Lever's disability signature.
     const namedField = entryAnswer(row, ctx) || leverSignatureDate(row, rows, bank) || highSchoolAnswer(row, ctx);
@@ -503,7 +512,7 @@ export function decide(rows, ctx, server, state) {
     // Privacy Policy": with the profile's standing permission on, it is ticked
     // straight from that, the same on every form, no model involved. With it
     // off (the default) the box goes through the usual consent handling below.
-    if (row.kind === 'checkbox' && looksLikeTermsAgreement(row.label)
+    if (row.kind === 'checkbox' && looksLikeTermsAgreement(row.label) && !isMarketingOptIn(row)
         && bank.accepts_employer_terms_and_privacy_policy === 'Yes') {
       const value = coerce('yes', row);
       if (value !== null) {
@@ -556,11 +565,21 @@ export function decide(rows, ctx, server, state) {
       // reach for after shapePhone() has done its work.
       const shapes = candidatesFor(entry.key, raw, bank);
       d.candidates = shapes.length > 1 ? shapes : [];
+      // A location or city box takes a row naming THIS city, never a
+      // neighbouring town of the same state (the writer's placeRowOk).
+      const homeCity = String((bank || {}).address_city || '').trim();
+      if ((entry.key === 'location' || entry.key === 'address_city') && homeCity) d.place = { city: homeCity };
       // A degree dropdown is opened once and chosen from in full, by
       // degreeOption — not searched by typing each candidate in turn, which
       // costs a wait per spelling ("BTECH", "B.Tech", "Bachelor's Degree"…).
       if (entry.key === 'degree' && (row.kind === 'combobox' || row.kind === 'select')) {
         d.readFirst = { key: 'degree', stored: raw };
+      }
+      // An experience dropdown is a short list of bands that filters as you
+      // type: "2" typed hides "1-3 Years". Opened and read whole, then the band
+      // holding the years is chosen (experienceBand; IDfy, Dec 2026).
+      if (entry.key === 'years_of_experience' && row.kind === 'combobox') {
+        d.readFirst = { key: 'years_of_experience', stored: raw };
       }
       // Workday's "Type to Add Skills": one search-and-tick per skill, so the
       // profile's comma-joined skills go as a list. Sent whole, the string
@@ -705,6 +724,43 @@ export function adultAgeAnswer(label) {
 export function looksLikeTermsAgreement(label) {
   const t = String(label == null ? '' : label);
   return TERMS_RE.test(t) && !OPT_IN_RE.test(t);
+}
+
+// A box whose own words say nothing ("I agree", "Yes"): its meaning is the
+// paragraph above it. Abbott's text-message opt-in is exactly this — "By
+// checking the box below, I agree to receive text messages, WhatsApp and/or
+// emails…" in one box, and a checkbox labelled "I agree" under it.
+const BARE_AGREE_RE = /^[\s*]*(yes|i agree|agree|i accept|accept|i consent|consent|i do|ok(ay)?)[\s.!*]*$/i;
+const MARKETING_ABOVE_RE = new RegExp(`${OPT_IN_RE.source}|\\bcompany news\\b`, 'i');
+const ABOVE_MIN_CHARS = 20;
+const ABOVE_MAX_CHARS = 300;
+
+/**
+ * The words just above a checkbox: the nearest earlier sibling with text, on
+ * the box's way up the page. '' when the nearest one is another question (it
+ * holds a box of its own) or nothing is found close by.
+ */
+function textAbove(el) {
+  let node = el;
+  for (let depth = 0; node && node.parentElement && depth < 5; depth++) {
+    let prev = node.previousElementSibling;
+    for (let hops = 0; prev && hops < 2; hops++, prev = prev.previousElementSibling) {
+      try {
+        if (prev.querySelector('input[type="checkbox"], input[type="radio"]')) return '';
+      } catch (_) { return ''; }
+      const t = String(prev.textContent || '').replace(/\s+/g, ' ').trim();
+      if (t.length >= ABOVE_MIN_CHARS) return t.slice(0, ABOVE_MAX_CHARS);
+    }
+    node = node.parentElement;
+  }
+  return '';
+}
+
+/** A checkbox that signs the person up to be contacted: texts, newsletters, job alerts. */
+export function isMarketingOptIn(row) {
+  const label = String((row && row.label) || '');
+  if (OPT_IN_RE.test(label)) return true;
+  return BARE_AGREE_RE.test(label) && !!(row && row.el) && MARKETING_ABOVE_RE.test(textAbove(row.el));
 }
 
 function base(row) {
@@ -2432,6 +2488,13 @@ function pickFromOptions(text, row, options) {
       || (row.kind === 'select' || row.wholeList ? highSchoolDiploma(text, options) : null);
   }
   if (row.candidateKey === 'previous_employer') return previousEmployerOption(text, options);
+  // "2" years against "0-1 Years / 1-3 Years / 3-5 Years": the band holding it.
+  // A list of bands is answered from the bands or not at all — the fuzzy
+  // matcher below would take "12+ Years" for "2" (IDfy, Dec 2026).
+  if (row.candidateKey === 'years_of_experience') {
+    const band = experienceBand(text, options);
+    if (band !== undefined) return band;
+  }
   // A country, against a list of countries: exactly that country or none —
   // never "British Indian Ocean Territory" for "Indian".
   // On a paged list (SuccessFactors) the options read are its first page only:
@@ -2460,6 +2523,56 @@ function pickFromOptions(text, row, options) {
   const match = bestCandidateMatch(candidates, bare, guard);
   if (match != null) return options[bare.indexOf(match)];
   return declineFallback(text, options);
+}
+
+/**
+ * The option of a years-of-experience list that holds `text`'s number of years.
+ *
+ * undefined: these options are not a list of year bands (fewer than two read
+ * as one) or the answer holds no number — the ordinary matching decides.
+ * null: a list of bands with none holding the number — left for the person.
+ *
+ * Where two bands share an end ("1-3", "3-5" for 3 years) the one starting at
+ * the number is taken. A fraction no band holds ("2.5" against "1-2", "3-5")
+ * counts as its whole years.
+ */
+export function experienceBand(text, options) {
+  const m = String(text || '').match(/\d+(?:\.\d+)?/);
+  if (!m) return undefined;
+  const years = parseFloat(m[0]);
+  const bands = options.map(o => ({ option: o, band: yearBand(o) })).filter(x => x.band);
+  if (bands.length < 2) return undefined;
+  const holds = (b, y) => (b.loOpen ? y > b.lo : y >= b.lo) && (b.hiOpen ? y < b.hi : y <= b.hi);
+  for (const y of years === Math.floor(years) ? [years] : [years, Math.floor(years)]) {
+    const fits = bands.filter(x => holds(x.band, y));
+    if (!fits.length) continue;
+    const starts = fits.find(x => x.band.lo === y && !x.band.loOpen);
+    return (starts || fits[0]).option;
+  }
+  return null;
+}
+
+/** "1-3 Years" -> {lo: 1, hi: 3}; "10+ Years", "Less than 1 year", "Fresher"; else null. */
+function yearBand(option) {
+  const o = String(option || '').toLowerCase();
+  if (/\bmonths?\b/.test(o) && !/\b(years?|yrs?)\b/.test(o)) {
+    const n = (o.match(/\d+(?:\.\d+)?/g) || []).map(Number);
+    if (!n.length) return null;
+    return yearBand(o.replace(/\d+(?:\.\d+)?/g, d => String(Number(d) / 12)).replace(/months?/g, 'years'));
+  }
+  if (/\bmonths?\b/.test(o)) return null;            // "6 months - 1 year": mixed units
+  const nums = (o.match(/\d+(?:\.\d+)?/g) || []).map(Number);
+  if (!nums.length) {
+    return /\b(fresher|no experience|none|entry[- ]level)\b/.test(o) ? { lo: 0, hi: 0 } : null;
+  }
+  if (nums.length > 2) return null;
+  if (nums.length === 2) return nums[0] <= nums[1] ? { lo: nums[0], hi: nums[1] } : null;
+  const n = nums[0];
+  if (/\b(more than|over|greater than)\b|>/.test(o)) return { lo: n, hi: Infinity, loOpen: true };
+  if (/\+|\b(above|or more|plus|at least|minimum)\b/.test(o)) return { lo: n, hi: Infinity };
+  if (/\b(less than|under|below|fewer than)\b|</.test(o)) return { lo: 0, hi: n, hiOpen: true };
+  if (/\b(up ?to|within|max(imum)?)\b/.test(o)) return { lo: 0, hi: n };
+  return { lo: n, hi: n };
 }
 
 // Answers whose options are only ever chosen within their own group: a

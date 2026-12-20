@@ -19,7 +19,7 @@ import { commitMatches, bestOptionMatch, looksLikeDecline, normalizeOptionText, 
 import { coerce, candidatesFor, citizenshipOption, degreeEntry, sharesWord } from './plan.js';
 import { scrollIntoView, dismissListbox, reprobe, datePartOf, isNodeVisible, isNodeDrawn, hiddenReason,
          isChosenValue, isChoiceSelected, controlAncestor, readComboboxOptions, picklistButton,
-         isBlankOption, datePickerHost, ownOptions, isCalendarInput }
+         isBlankOption, datePickerHost, ownOptions, isCalendarInput, optionLabel }
   from './discover.js';
 import { TIMING, sleep } from './timing.js';
 import { countryOf, countryOption, countryShare } from './countries.js';
@@ -344,12 +344,21 @@ function searchToken(value) {
   return head.length >= 2 ? head : text;
 }
 
-export async function commitCombobox(row, value, candidates, readFirst, drill) {
+export async function commitCombobox(row, value, candidates, readFirst, drill, place) {
   const el = row.el;
   if (!el) return false;
   // `value` stays the primary answer; the rest are other shapes of it that
   // this list might be the one to want. See candidatesFor() in plan.js.
   const shapes = dedupe([value].concat(candidates || []));
+  // A location whose city we know: only a row naming that city, or exactly one
+  // of the answer's own shapes ("West Bengal, India" on a list of states). The
+  // "West Bengal" search on IDfy listed four other towns of the state, and the
+  // nearest spelling of "Kolkata, West Bengal, India" was "Sankari" (Dec 2026).
+  const city = place && place.city && namesPlace(place.city, value) ? place.city : '';
+  const usable = nodes => (city ? nodes.filter(n => placeRowOk(city, shapes, optionLabel(n))) : nodes);
+  // Searching goes on until a list names the city, not merely the state.
+  const offers = nodes => (city ? nodes.some(n => namesPlace(city, optionLabel(n)))
+                                : listOffersAny(shapes, nodes));
 
   // Never trade a real answer for a "prefer not to say" one. plan.js checks
   // this too; repeated here because a repair sweep can call the writer directly
@@ -419,7 +428,7 @@ export async function commitCombobox(row, value, candidates, readFirst, drill) {
           options = await waitForPromptResults(el, shapes, isSet);
           row.searchTrace.push(Object.assign(searchStep(query, input, el, options), { searchedWithEnter: true }));
           if (isSet()) return true;
-          if (options.length && listOffersAny(shapes, options)) break;
+          if (options.length && offers(options)) break;
           continue;   // key-by-key typing does nothing here: next query, no retype
         }
         options = await waitForOptions(el, TIMING.optionWaitMs);
@@ -433,7 +442,7 @@ export async function commitCombobox(row, value, candidates, readFirst, drill) {
           row.searchTrace.push(Object.assign(searchStep(query, input, el, options), { stillLoading: true }));
           break;
         }
-        if (!options.length || !listOffersAny(shapes, options)) {
+        if (!options.length || !offers(options)) {
           // Widgets that filter only on real keystrokes (Oracle): typed key by
           // key. Also when the list is NOT empty but lacks the answer — Oracle
           // opens on its full, unfiltered list (Andaman…, Andhra Pradesh…) and
@@ -457,15 +466,25 @@ export async function commitCombobox(row, value, candidates, readFirst, drill) {
           options = await waitForOptions(el, TIMING.optionWaitMs);
         }
         row.searchTrace.push(searchStep(query, input, el, options));
-        if (options.length && listOffersAny(shapes, options)) break;
+        if (options.length && offers(options)) break;
+      }
+      // No list named the city. A first search can be slow to answer — IDfy's
+      // Google Places box gave nothing for "Kolkata" in 2.6 s, then listed it
+      // when typed by hand. The city once more, given the remote-search wait.
+      if (city && !wdPrompt && !offers(options)) {
+        note('search', `"${city}" again, longer wait`);
+        await typeText(input, city, 8);
+        options = await waitForMatchingOptions(el, [city], TIMING.remoteSearchMs);
+        row.searchTrace.push(searchStep(city, input, el, options));
       }
     }
+    options = usable(options);
 
     // EEO: choose exactly as the planner would have with the list in hand —
     // same shapes, same guards, same decline fallback — never the bare fuzzy
     // matcher, which rates "Male" close to "Female".
     if (readFirst) {
-      let labels = options.map(n => (n.textContent || '').replace(/\s+/g, ' ').trim());
+      let labels = options.map(n => optionLabel(n));
       // A button's list opens with all its rows; a search box's may not.
       let pick = pickReadFirst(readFirst, labels, isButton);
       // A Workday search-box list opens with a few of its rows drawn: 2 of Gender
@@ -513,7 +532,7 @@ export async function commitCombobox(row, value, candidates, readFirst, drill) {
     // Every shape, against the list we already have open: no extra open, no
     // extra wait, and the list itself settles what the field meant.
     for (const shape of options.length ? shapes : []) {
-      const before = options.map(n => (n.textContent || '').replace(/\s+/g, ' ').trim());
+      const before = options.map(n => optionLabel(n));
       if (!await clickMatchingOption(el, shape, options)) continue;
       // Workday's hierarchical prompt: the country row opens its own level
       // (India › Citizen / Permanent Resident) rather than selecting.
@@ -532,7 +551,7 @@ export async function commitCombobox(row, value, candidates, readFirst, drill) {
     // answer's shapes. A list that never filtered highlights its first entry
     // ("Andhra Pradesh" on Oracle's State), and Enter would commit a wrong answer.
     // Not for a button dropdown, where the highlighted row is simply the first one.
-    if (!isButton && highlightedMatches(el, shapes)) {
+    if (!isButton && highlightedMatches(el, shapes, city)) {
       const input = typableInput(row) || el;
       fireKey(input, 'keydown', 'Enter');
       fireKey(input, 'keyup', 'Enter');
@@ -604,7 +623,7 @@ async function commitMultiselect(row, value, candidates, readFirst, fromProfile)
     }
     return null;
   };
-  const labelsOf = rows => rows.map(n => (n.textContent || '').replace(/\s+/g, ' ').trim());
+  const labelsOf = rows => rows.map(n => optionLabel(n));
   let rows = [];
   try {
     scrollIntoView(button || row.el);
@@ -648,7 +667,7 @@ async function commitMultiselect(row, value, candidates, readFirst, fromProfile)
     }
     if (!readFirst) {
       for (const shape of shapes) {
-        const near = rows.filter(n => sharesWord(shape, n.textContent));
+        const near = rows.filter(n => sharesWord(shape, optionLabel(n)));
         if (!near.length || !await clickMatchingOption(row.el, shape, near)) continue;
         if (await settlesTo(row, labelsOf(near))) {
           const now = reprobe(row);
@@ -708,7 +727,7 @@ async function commitMultiselect(row, value, candidates, readFirst, fromProfile)
  */
 function searchStep(query, input, el, options) {
   note('results', `${(options || []).length} rows: ${(options || []).slice(0, 4)
-    .map(n => (n.textContent || '').replace(/\s+/g, ' ').trim()).join(' | ')}`);
+    .map(n => optionLabel(n)).join(' | ')}`);
   const doc = el.ownerDocument || globalThis.document;
   let cells = 0;
   try { cells = doc.querySelectorAll('[role="gridcell"], [role="option"]').length; } catch (e) { cells = -1; }
@@ -720,7 +739,7 @@ function searchStep(query, input, el, options) {
     optionsMatched: (options || []).length,
     rowsOnPage: cells,
     rowsSkipped: (options || []).length ? undefined : rowsRejected(doc),
-    firstOffered: (options || []).slice(0, 5).map(n => (n.textContent || '').replace(/\s+/g, ' ').trim()),
+    firstOffered: (options || []).slice(0, 5).map(n => optionLabel(n)),
   };
 }
 
@@ -728,7 +747,7 @@ function reportDropdownFailure(row, value, options) {
   // Kept on the row so the sidebar can offer these as a dropdown: the options of
   // a field answered from the profile are only read here, at write time.
   try {
-    row.seenOptions = (options || []).map(n => (n.textContent || '').replace(/\s+/g, ' ').trim())
+    row.seenOptions = (options || []).map(n => optionLabel(n))
       .filter(Boolean).slice(0, 200);
   } catch (e) { /* the report below still runs */ }
   try {
@@ -739,7 +758,7 @@ function reportDropdownFailure(row, value, options) {
     console.log('wanted  :', value);
     console.log('control :', el && el.outerHTML ? el.outerHTML.slice(0, 400) : el);
     console.log('options seen:', (options || []).map(n =>
-      (n.textContent || '').replace(/\s+/g, ' ').trim()).slice(0, 30));
+      optionLabel(n)).slice(0, 30));
     console.log('option markup (first):',
       options && options[0] && options[0].outerHTML ? options[0].outerHTML.slice(0, 400) : '(none)');
     console.log('field now reads:', after);
@@ -961,7 +980,7 @@ async function waitForReadFirstPick(el, readFirst, before, ms) {
   let answeredAt = 0;
   for (;;) {
     const options = visibleOptionNodes(doc, el);
-    const labels = options.map(n => (n.textContent || '').replace(/\s+/g, ' ').trim());
+    const labels = options.map(n => optionLabel(n));
     const pick = options.length ? pickReadFirst(readFirst, labels) : null;
     if (pick) { noteWait('answer in the list', limit, startedAt, false); return { options, labels, pick }; }
     // Answered: new rows, or the old ones gone (a search that found nothing).
@@ -989,7 +1008,7 @@ async function waitForMatchingOptions(el, shapes, timeout) {
 }
 
 /** The option the widget has highlighted (aria-activedescendant, or marked), if it is one of ours. */
-function highlightedMatches(el, shapes) {
+function highlightedMatches(el, shapes, city) {
   const doc = el.ownerDocument || globalThis.document;
   let hl = null;
   const active = (el.getAttribute && el.getAttribute('aria-activedescendant')) || '';
@@ -999,13 +1018,28 @@ function highlightedMatches(el, shapes) {
       || /(^|[\s_-])(focused|highlighted|active|hover)($|[\s_-])/i.test(String(n.className || '')));
   }
   if (!hl) return false;
-  const text = (hl.textContent || '').replace(/\s+/g, ' ').trim();
+  const text = optionLabel(hl);
+  if (city && !placeRowOk(city, shapes, text)) return false;
   return shapes.some(sh => commitMatches(sh, text));
+}
+
+/** Every word of `city` is a whole word of `text`: "Kolkata West Bengal, India" names Kolkata. */
+function namesPlace(city, text) {
+  const want = normalizeOptionText(city).split(' ').filter(Boolean);
+  const got = new Set(normalizeOptionText(text).split(' ').filter(Boolean));
+  return want.length > 0 && want.every(w => got.has(w));
+}
+
+/** A row a location with a known city may take: it names the city, or is exactly one of the answer's shapes. */
+function placeRowOk(city, shapes, label) {
+  if (namesPlace(city, label)) return true;
+  const row = normalizeOptionText(label);
+  return !!row && shapes.some(sh => normalizeOptionText(sh) === row);
 }
 
 /** Does this open list hold an option for any of the answer's shapes? */
 function listOffersAny(shapes, nodes) {
-  const labels = nodes.map(n => (n.textContent || '').replace(/\s+/g, ' ').trim());
+  const labels = nodes.map(n => optionLabel(n));
   return shapes.some((sh) => {
     // A country is offered only by naming it. SuccessFactors lists one page at
     // a time and searches its server: "British Indian Ocean Territory" on the
@@ -1040,7 +1074,7 @@ function isStrictCountry(value, labels) {
 }
 
 async function clickMatchingOption(el, value, nodes) {
-  const labels = nodes.map(n => (n.textContent || '').replace(/\s+/g, ' ').trim());
+  const labels = nodes.map(n => optionLabel(n));
   // The exact option first. A whole-word match alone took the FIRST row holding
   // every word — Workday's results list "Computer & Info Science" above
   // "Computer Science", and the wrong one was clicked.
@@ -1083,7 +1117,7 @@ function rowClickTarget(node, label) {
   try { workdayRow = node.matches(WD_ROW) || !!node.querySelector(WD_ROW); } catch (e) { workdayRow = false; }
   if (workdayRow) {
     for (const d of node.querySelectorAll('*')) {
-      if ((d.textContent || '').replace(/\s+/g, ' ').trim() === label) target = d;
+      if (optionLabel(d) === label) target = d;
     }
   }
   return target;
@@ -1113,7 +1147,7 @@ async function waitForPromptResults(el, shapes, done, opts) {
   const stale = (opts && opts.staleSig) || '';
   const STALE_TRUST_MS = 2500;
   const offers = nodes => {
-    const labels = nodes.map(n => (n.textContent || '').replace(/\s+/g, ' ').trim());
+    const labels = nodes.map(n => optionLabel(n));
     if (stale && labels.join('\n') === stale && Date.now() - start < STALE_TRUST_MS) return false;
     return shapes.some(s => pick(s, labels) >= 0);
   };
@@ -1148,7 +1182,7 @@ function promptPills(row) {
   const box = p && p.workdayMultiselect && p.workdayMultiselect(typableInput(row) || row.el);
   if (!box) return [];
   return Array.from(box.querySelectorAll('[data-automation-id="selectedItem"]'))
-    .map(n => (n.textContent || '').replace(/\s+/g, ' ').trim()).filter(Boolean);
+    .map(n => optionLabel(n)).filter(Boolean);
 }
 
 /** The result row for `want`: the exact one, else the first holding all its words. Never fuzzy. */
@@ -1221,12 +1255,12 @@ async function commitPromptMulti(row, values) {
     // What the list says before this search, so its leftovers are not taken
     // for this search's results.
     const before = visibleOptionNodes(el.ownerDocument || globalThis.document, el)
-      .map(n => (n.textContent || '').replace(/\s+/g, ' ').trim()).join('\n');
+      .map(n => optionLabel(n)).join('\n');
     writeSearch(skill);
     fireKey(input, 'keydown', 'Enter');
     fireKey(input, 'keyup', 'Enter');
     const options = await waitForPromptResults(el, [skill], null, { staleSig: before, pick: skillResultFor });
-    const labels = options.map(n => (n.textContent || '').replace(/\s+/g, ' ').trim());
+    const labels = options.map(n => optionLabel(n));
     note('results', `${labels.length} rows`);
     const idx = skillResultFor(skill, labels);
     if (idx < 0) return 'missing';
@@ -1238,13 +1272,13 @@ async function commitPromptMulti(row, values) {
     // gone. Settle, then take the row as it is NOW.
     await sleep(Math.max(TIMING.settleMs, 150));
     const rowNow = () => visibleOptionNodes(el.ownerDocument || globalThis.document, el)
-      .find(n => (n.textContent || '').replace(/\s+/g, ' ').trim() === label) || null;
+      .find(n => optionLabel(n) === label) || null;
     const press = (node) => {
       // The innermost element holding the text, so the click bubbles up through
       // whatever inside the row listens (the checkbox, the label, the row).
       let target = node;
       for (const d of node.querySelectorAll('*')) {
-        if ((d.textContent || '').replace(/\s+/g, ' ').trim() === label) target = d;
+        if (optionLabel(d) === label) target = d;
       }
       try { target.scrollIntoView({ block: 'nearest' }); } catch (e) {}
       pressPointer(target);
@@ -1333,17 +1367,17 @@ async function drillDown(row, el, shapes, drill, before) {
   for (;;) {
     if (isSet()) { note('held'); noteWait('answer after the click', limit, startedAt, false); return true; }
     const nodes = visibleOptionNodes(doc, el);
-    const labels = nodes.map(n => (n.textContent || '').replace(/\s+/g, ' ').trim());
+    const labels = nodes.map(n => optionLabel(n));
     if (labels.length && labels.some(l => !was.has(l))) {
       const pick = citizenshipOption(drill, labels);
       if (pick) {
         await sleep(Math.max(TIMING.settleMs, 100));
         const fresh = visibleOptionNodes(doc, el);
-        const node = fresh.find(n => (n.textContent || '').replace(/\s+/g, ' ').trim() === pick)
+        const node = fresh.find(n => optionLabel(n) === pick)
           || nodes[labels.indexOf(pick)];
         let target = node;
         for (const d of node.querySelectorAll('*')) {
-          if ((d.textContent || '').replace(/\s+/g, ' ').trim() === pick) target = d;
+          if (optionLabel(d) === pick) target = d;
         }
         try { target.scrollIntoView({ block: 'nearest' }); } catch (e) {}
         pressPointer(target);
@@ -1394,7 +1428,7 @@ async function pickInHierarchy(row, leaf, parents, deadline) {
   const doc = el.ownerDocument || globalThis.document;
   const input = typableInput(row) || el;
   const listWaitMs = Math.max(TIMING.optionWaitMs * 2, 1000);
-  const text = n => (n.textContent || '').replace(/\s+/g, ' ').trim();
+  const text = n => optionLabel(n);
   const want = normalizeOptionText(leaf);
   const rowsNow = () => visibleOptionNodes(doc, el);
   const leafRow = () => rowsNow().find(n => normalizeOptionText(text(n)) === want) || null;
@@ -1880,14 +1914,16 @@ export async function applyDecision(decision) {
       // jump to whichever starts with those letters — "Higher Secondary" became
       // "Higher Degree" on Abbott's Degree (Dec 2026).
       if (!wrote && !hasRealOptions(row.el)) {
-        wrote = await commitCombobox(row, value, decision.candidates, decision.readFirst, decision.drill);
+        wrote = await commitCombobox(row, value, decision.candidates, decision.readFirst, decision.drill,
+                                     decision.place);
       }
       break;
     case 'combobox':
       wrote = decision.hierarchy && isWorkdayPrompt(row.el)
         ? await commitHierarchyPick(row, decision.hierarchy.leaf, decision.hierarchy.parents,
                                     decision.hierarchy.fallback)
-        : await commitCombobox(row, value, decision.candidates, decision.readFirst, decision.drill);
+        : await commitCombobox(row, value, decision.candidates, decision.readFirst, decision.drill,
+                               decision.place);
       break;
     case 'radio':
     case 'checkbox':
