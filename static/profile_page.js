@@ -803,7 +803,7 @@
     { label: "Fill out your work eligibility", weight: 10, section: "eligibility",
       done: function (v) { return !!(v.workAuthorized && v.requiresSponsorship); } },
     { label: "Fill out your job preferences", weight: 10, section: "availability",
-      done: function (v) { return !!(v.remotePreference || v.willingToRelocate || v.noticePeriod || v.expectedSalary); } },
+      done: function (v) { return !!(v.remotePreference || v.willingToRelocate || v.noticePeriod || v.expectedSalary || v.currentSalary); } },
   ];
 
   function level(pct) {

@@ -698,6 +698,7 @@
     isConditionalFollowUp: () => isConditionalFollowUp,
     isMotivationQuestion: () => isMotivationQuestion,
     isNeverFill: () => isNeverFill,
+    isPhoneNumberField: () => isPhoneNumberField,
     isPlaceholderOption: () => isPlaceholderOption,
     isoMonth: () => isoMonth,
     isoYear: () => isoYear,
@@ -708,12 +709,15 @@
     looksSecret: () => looksSecret,
     matchFieldKey: () => matchFieldKey,
     matchSensitiveKey: () => matchSensitiveKey,
+    namesPhone: () => namesPhone,
     normalizeOptionText: () => normalizeOptionText,
     parseLooseDate: () => parseLooseDate,
+    phoneFits: () => phoneFits,
     questionSignature: () => questionSignature,
     similarity: () => similarity,
     splitPhone: () => splitPhone,
     stripRegionSuffix: () => stripRegionSuffix,
+    wantsNationalNumber: () => wantsNationalNumber,
     withoutEmployer: () => withoutEmployer
   });
   function questionSignature(text) {
@@ -1130,6 +1134,42 @@ what when where which who will with would you your now future
     out.e164 = "+" + digits;
     return out;
   }
+  var WHOLE_NUMBER_RE = /\b(with|including|incl|include)\b[^.]{0,16}?\b(country|dial(l?ing)?|isd|calling)\s+code\b/i;
+  var NATIONAL_ONLY_RE = /\bwithout\b[^.]{0,16}?\b(country|dial(l?ing)?|isd|calling)\s+code\b|\bno\s+(country|isd)\s+code\b|\b(10|ten)[\s-]?digits?\b/i;
+  var PHONE_WORDS_RE = /\b(phone|mobile|telephone|whats\s?app)\b|\bwhat'?\s?s\s+app\b/i;
+  function isPhoneNumberField(row) {
+    if (!row) return false;
+    const label = String(row.label || "");
+    if (/extension|\bext\b|device|type|code/i.test(label) && !WHOLE_NUMBER_RE.test(label)) return false;
+    return row.hints && row.hints.type === "tel" || PHONE_WORDS_RE.test(label);
+  }
+  function namesPhone(label) {
+    return PHONE_WORDS_RE.test(String(label || ""));
+  }
+  function wantsNationalNumber(row) {
+    const hints = row && row.hints || {};
+    if (hints.type === "number") return true;
+    const text = `${row && row.label || ""} ${hints.placeholder || ""}`;
+    if (WHOLE_NUMBER_RE.test(text)) return false;
+    return NATIONAL_ONLY_RE.test(text);
+  }
+  function phoneFits(value, hints) {
+    const h = hints || {};
+    if (h.maxLength && value.length > h.maxLength) return false;
+    if (h.pattern) {
+      let re = null;
+      for (const flags of ["v", "u", ""]) {
+        try {
+          re = new RegExp(`^(?:${h.pattern})$`, flags);
+          break;
+        } catch (e) {
+          re = null;
+        }
+      }
+      if (re && !re.test(value)) return false;
+    }
+    return true;
+  }
   var MONTHS = {
     jan: 1,
     january: 1,
@@ -1207,6 +1247,7 @@ what when where which who will with would you your now future
     const type = String(h.type || "").toLowerCase();
     if (type === "date") return `${d.y}-${pad(d.m)}-${pad(d.d)}`;
     if (type === "month") return `${d.y}-${pad(d.m)}`;
+    if (type === "number" || /^\s*yyyy\s*$/i.test(String(h.placeholder || ""))) return String(d.y);
     const hint = `${h.placeholder || ""} ${h.pattern || ""} ${h.format || ""}`.toLowerCase();
     if (/yyyy[-/.]mm[-/.]dd|iso/.test(hint)) return `${d.y}-${pad(d.m)}-${pad(d.d)}`;
     if (/dd[-/.]mm[-/.]yyyy/.test(hint)) return `${pad(d.d)}/${pad(d.m)}/${d.y}`;
@@ -1386,7 +1427,23 @@ what when where which who will with would you your now future
     // only into a field whose options are honorifics (hasHonorificOptions).
     { key: "name_title", labels: ["title", "salutation", "name prefix", "honorific", "prefix"] },
     { key: "email", labels: ["email", "email address", "e mail", "contact email"] },
-    { key: "phone", labels: ["phone", "phone number", "mobile", "mobile number", "telephone", "contact number", "cell"] },
+    // A WhatsApp number is the person's phone number (shaped for its box by
+    // shapePhone: a number-only box gets it without the dial code).
+    { key: "phone", labels: [
+      "phone",
+      "phone number",
+      "mobile",
+      "mobile number",
+      "telephone",
+      "contact number",
+      "cell",
+      "whatsapp number",
+      "whatsapp mobile number",
+      "whatsapp contact number",
+      "whatsapp phone number",
+      "whats app number",
+      "what s app number"
+    ] },
     // location
     { key: "location", labels: ["location", "current location", "where are you based", "where do you live"] },
     // Where the person would like to WORK (Oracle: "Select up to 3 work
@@ -1406,7 +1463,9 @@ what when where which who will with would you your now future
     // on Oracle, "Country Phone Code" on Workday). Answered from the stored phone
     // number — before this it matched nothing, went to the model, and Oracle's
     // picker was left empty, so the form rejected the number beside it.
-    { key: "phone_country_code", labels: ["country code", "phone country code", "country phone code", "dial code", "dialing code", "calling code", "country calling code", "phone code"] },
+    // Never "Phone — … your phone number including country code": that is the
+    // whole number (notRe; see WHOLE_NUMBER_RE).
+    { key: "phone_country_code", notRe: /\b(with|including|incl|include)\b.*\bcode\b/, labels: ["country code", "phone country code", "country phone code", "dial code", "dialing code", "calling code", "country calling code", "phone code"] },
     // "Country of Application": the country of residence (the person's choice, Oct 2026).
     { key: "address_country", labels: ["country", "country of residence", "country of application"] },
     { key: "postal_code", labels: ["zip", "zip code", "postal code", "postcode", "pin code"] },
@@ -1454,17 +1513,23 @@ what when where which who will with would you your now future
     { key: "gpa", labels: ["gpa", "cgpa", "grade point average", "percentage marks", "academic score"] },
     // logistics
     { key: "notice_period", labels: ["notice period", "how much notice", "notice"] },
-    { key: "available_start_date", labels: [
-      "start date",
-      "available start date",
-      "when can you start",
-      "earliest start date",
-      "availability date",
-      // ExxonMobil (Oct 2026): "When are you available to start working?",
-      // "…when is the earliest you will be able to start employment?"
-      "available to start",
-      "earliest start"
-    ] },
+    {
+      key: "available_start_date",
+      labels: [
+        "start date",
+        "available start date",
+        "when can you start",
+        "earliest start date",
+        "availability date",
+        // ExxonMobil (Oct 2026): "When are you available to start working?",
+        // "…when is the earliest you will be able to start employment?"
+        "available to start",
+        "earliest start"
+      ],
+      // Never a year or month alone: "Start date year" is Greenhouse's Education
+      // start year, which "start date" claimed (Databricks, Dec 2026).
+      not: ["year", "month"]
+    },
     { key: "willing_to_relocate", labels: ["relocate", "willing to relocate", "open to relocation"] },
     { key: "remote_work_preference", labels: ["remote preference", "work preference", "work arrangement", "onsite or remote", "hybrid preference"] },
     { key: "how_did_you_hear_about_us", labels: ["how did you hear", "how did you find", "referral source", "where did you hear about us", "source"] },
@@ -1490,6 +1555,8 @@ what when where which who will with would you your now future
     { key: "country_of_birth", sensitive: true, labels: ["country of birth", "country territory of birth", "birth country", "country where you were born"] },
     { key: "city_of_birth", sensitive: true, labels: ["city of birth", "place of birth", "birth city", "town of birth", "birthplace"] },
     { key: "expected_salary", sensitive: true, labels: ["expected salary", "salary expectation", "desired salary", "compensation expectation", "expected ctc", "desired compensation"] },
+    // What the person earns now — the profile's own answer, never the expected one.
+    { key: "current_salary", sensitive: true, labels: ["current salary", "current ctc", "present salary", "present ctc", "current compensation", "current annual salary", "current base salary", "last drawn salary", "existing ctc"] },
     { key: "gender", sensitive: true, labels: ["gender", "gender identity", "gender do you identify as", "gender you identify with", "gender identify", "sex"] },
     // "identify your race": the bare 'race' is one word, and one-word synonyms
     // absorb only one extra word — Greenhouse's "Please identify your race" has two.
@@ -1551,12 +1618,19 @@ what when where which who will with would you your now future
     [/\bcentre(s)?\b/gi, "center$1"],
     [/\blicence(s)?\b/gi, "license$1"]
   ];
+  function ruledOut(entry, sig) {
+    if (!entry) return false;
+    if (entry.notRe && entry.notRe.test(String(sig || ""))) return true;
+    if (!entry.not) return false;
+    const words = new Set(String(sig || "").split(" "));
+    return entry.not.some((w) => words.has(w));
+  }
   function matchFieldKey(label, entries) {
     label = String(label || "").replace(OPTIONALITY_RE, " ").trim();
     for (const [re, us] of BRITISH_SPELLINGS) label = label.replace(re, us);
     const sig = questionSignature(label);
     if (!sig) return null;
-    const pool = entries || FIELD_SYNONYMS;
+    const pool = (entries || FIELD_SYNONYMS).filter((e) => !ruledOut(e, sig));
     for (const entry of pool) {
       for (const syn of entry.labels) {
         if (questionSignature(syn) === sig) return entry;
@@ -1581,7 +1655,7 @@ what when where which who will with would you your now future
     work_authorization: ["authorized_to_work_in_country"],
     citizenship: ["citizenship_status", "nationality"],
     birth: ["date_of_birth", "country_of_birth", "city_of_birth"],
-    salary: ["expected_salary"],
+    salary: ["expected_salary", "current_salary"],
     demographic: [
       "gender",
       "race_ethnicity",
@@ -1606,8 +1680,9 @@ what when where which who will with would you your now future
     if (category === "work_authorization") {
       return FIELD_SYNONYMS.find((e) => e.key === "authorized_to_work_in_country") || null;
     }
-    if (category === "salary" && !/\b(current|present|last|previous|existing)\b/.test(questionSignature(label))) {
-      return FIELD_SYNONYMS.find((e) => e.key === "expected_salary") || null;
+    if (category === "salary") {
+      const current2 = /\b(current|present|last|previous|existing)\b/.test(questionSignature(label));
+      return FIELD_SYNONYMS.find((e) => e.key === (current2 ? "current_salary" : "expected_salary")) || null;
     }
     if (category === "demographic") {
       const sig = questionSignature(label);
@@ -2857,7 +2932,7 @@ what when where which who will with would you your now future
   function groupIdentity(el, d, kind) {
     if (kind !== "radio" && kind !== "checkbox") return null;
     const name = el.getAttribute && el.getAttribute("name");
-    if (name) return `name:${kind}:${name}`;
+    if (name && !(kind === "checkbox" && nameIsOwnLabel(el))) return `name:${kind}:${name}`;
     const group = el.closest && el.closest('[role="radiogroup"], fieldset');
     if (group) {
       if (!group.__tcvGroupId) {
@@ -2867,6 +2942,12 @@ what when where which who will with would you your now future
       return `grp:${kind}:${group.__tcvGroupId}:${run}`;
     }
     return null;
+  }
+  function nameIsOwnLabel(el) {
+    const name = clean(el.getAttribute && el.getAttribute("name")).toLowerCase();
+    if (!name) return false;
+    const labels = el.labels && el.labels.length ? Array.from(el.labels) : el.closest && el.closest("label") ? [el.closest("label")] : [];
+    return labels.some((l) => clean(l.textContent).toLowerCase() === name);
   }
   var CHECKBOX_RUN_GAP_CHARS = 150;
   function textBetween(a, b) {
@@ -2891,7 +2972,7 @@ what when where which who will with would you your now future
     const byGroup = /* @__PURE__ */ new Map();
     for (const el of fields) {
       if (!el || el.tagName !== "INPUT" || String(el.type).toLowerCase() !== "checkbox") continue;
-      if (el.getAttribute("name")) continue;
+      if (el.getAttribute("name") && !nameIsOwnLabel(el)) continue;
       const group = el.closest('[role="radiogroup"], fieldset');
       if (!group) continue;
       if (!byGroup.has(group)) byGroup.set(group, []);
@@ -3968,6 +4049,9 @@ Zimbabwe|Zimbabwean
         if (!stored) {
           const fromSaved = savedDemographic();
           if (fromSaved) return fromSaved;
+          if (entry2 && entry2.key === "current_salary") {
+            return done(d, ASK, "", "", 0, "add your current salary to your profile, or type it here");
+          }
           const onProfile = PROFILE_CATEGORIES.has(category) && (category !== "demographic" && category !== "birth" && category !== "salary" || !!entry2) || !!(entry2 && entry2.sensitive);
           if (onProfile) return done(d, PROFILE, "", "", 0, profileHint(category, entry2));
           return done(d, ASK, "", "", 0, category === "salary" ? "we don't store your current salary \u2014 type it here" : "we never guess this \u2014 choose your answer");
@@ -4085,7 +4169,7 @@ Zimbabwe|Zimbabwean
           d.readFirst = { key: "degree", stored: raw };
         }
         if (entry.key === "years_of_experience" && row.kind === "combobox") {
-          d.readFirst = { key: "years_of_experience", stored: raw };
+          d.readFirst = { key: "years_of_experience", stored: raw, label: row.label };
         }
         if (entry.key === "top_skills" && row.multiPrompt) {
           const skills = splitSkills(raw);
@@ -5408,14 +5492,19 @@ Zimbabwe|Zimbabwean
       return pickFromOptions(text, row, options);
     }
     const hints = row.hints || {};
+    if (hints.type !== "date" && hints.type !== "month" && yearOnlyField(row)) {
+      return (text.match(/\b(19|20)\d{2}\b/) || [])[0] || null;
+    }
     if (hints.type === "date" || hints.type === "month" || looksLikeDateField(row)) {
       const shaped = formatDateForField(IMMEDIATELY_RE.test(text) ? todayIso() : text, hints);
       return shaped || null;
     }
-    if (hints.type === "tel" || /phone|mobile|contact number/i.test(row.label || "")) {
+    if (hints.type === "tel" || /phone|mobile|contact number/i.test(row.label || "") || namesPhone(row.label)) {
       return shapePhone(text, row);
     }
     if (hints.type === "number") {
+      const ph = /^\s*\+/.test(text) ? splitPhone(text.trim()) : null;
+      if (ph && ph.dialCode && ph.national.length >= 6) return ph.national;
       const numeric = text.replace(/[^\d.]/g, "");
       return numeric || null;
     }
@@ -5428,6 +5517,15 @@ Zimbabwe|Zimbabwean
     if (!looksLikeDecline(text)) return null;
     const found = findDeclineOption(options);
     return found == null ? null : typeof found === "string" ? found : found.label;
+  }
+  function yearOnlyField(row) {
+    const hints = row.hints || {};
+    const label = String(row.label || "");
+    const placeholder = String(hints.placeholder || "");
+    if (/\b(dd?|mm?|month|day)\b/i.test(`${placeholder} ${hints.format || ""} ${hints.pattern || ""}`)) return false;
+    if (/^\s*yyyy\s*$/i.test(placeholder)) return true;
+    if (hints.type === "number" && /\byear\b/i.test(`${label} ${placeholder}`)) return true;
+    return /\byear\b/i.test(label) && !/\b(month|day|dd|mm)\b/i.test(label);
   }
   function looksLikeDateField(row) {
     const hints = row.hints || {};
@@ -5451,6 +5549,8 @@ Zimbabwe|Zimbabwean
     if (row.candidateKey === "years_of_experience") {
       const band = experienceBand(text, options);
       if (band !== void 0) return band;
+      const yn = yearsYesNo(text, row.label, options);
+      if (yn !== void 0) return yn;
     }
     const country = countryOf(text);
     if (country && countryShare(options) >= 0.5) {
@@ -5479,6 +5579,34 @@ Zimbabwe|Zimbabwean
       const starts = fits.find((x) => x.band.lo === y && !x.band.loOpen);
       return (starts || fits[0]).option;
     }
+    return null;
+  }
+  function yearsYesNo(text, label, options) {
+    const yes = options.filter((o) => /^\s*yes\b/i.test(String(o)));
+    const no = options.filter((o) => /^\s*no\b/i.test(String(o)));
+    if (yes.length !== 1 || no.length !== 1) return void 0;
+    const m = String(text || "").match(/\d+(?:\.\d+)?/);
+    if (!m) return void 0;
+    const years = parseFloat(m[0]);
+    const need = yearsAsked(label);
+    if (!need) return null;
+    const meets = need.op === "gte" ? years >= need.n : need.op === "gt" ? years > need.n : need.op === "lt" ? years < need.n : years <= need.n;
+    return meets ? yes[0] : no[0];
+  }
+  function yearsAsked(label) {
+    const t = String(label || "").toLowerCase();
+    const N = "(\\d+(?:\\.\\d+)?)";
+    const YRS = "\\s*(?:years?|yrs?)";
+    const near = new RegExp(`${N}\\s*\\+?\\s*(?:\\+|or more|and above|or above|plus)?${YRS}|${N}\\s*\\+`);
+    if (!near.test(t)) return null;
+    let m;
+    if (m = t.match(new RegExp(`${N}\\s*\\+`))) return { n: +m[1], op: "gte" };
+    if (m = t.match(new RegExp(`${N}${YRS}?\\s*(?:or more|and above|or above|plus)`))) return { n: +m[1], op: "gte" };
+    if (m = t.match(new RegExp(`(?:minimum of|minimum|min\\.?|at least)\\s*${N}`))) return { n: +m[1], op: "gte" };
+    if (m = t.match(new RegExp(`(?:no more than|not more than|at most|up to|maximum of|max\\.?)\\s*${N}`))) return { n: +m[1], op: "lte" };
+    if (m = t.match(new RegExp(`(?:more than|over|greater than|above|in excess of|exceeding)\\s*${N}`))) return { n: +m[1], op: "gt" };
+    if (m = t.match(new RegExp(`(?:less than|fewer than|under|below)\\s*${N}`))) return { n: +m[1], op: "lt" };
+    if (m = t.match(new RegExp(`${N}${YRS}`))) return { n: +m[1], op: "gte" };
     return null;
   }
   function yearBand(option) {
@@ -5514,6 +5642,7 @@ Zimbabwe|Zimbabwean
     if (row.candidateKey) {
       const picked = pickFromOptions(text, row, options);
       if (picked != null || guardedKey(row.candidateKey)) return picked;
+      if (row.candidateKey === "years_of_experience" && yearsYesNo(text, row.label, options) !== void 0) return null;
     }
     const match = bestOptionMatch(text, options);
     if (match) return typeof match === "string" ? match : match.label;
@@ -5523,7 +5652,10 @@ Zimbabwe|Zimbabwean
   }
   function shapePhone(text, row) {
     const parts = splitPhone(text);
-    return row.hasCountryWidget ? parts.national || text : parts.e164 || text;
+    if (!parts.dialCode || !parts.national) return parts.e164 || text;
+    if (row.hasCountryWidget || wantsNationalNumber(row)) return parts.national;
+    const spaced = `${parts.dialCode} ${parts.national}`;
+    return phoneFits(spaced, row.hints) ? spaced : parts.e164;
   }
   function fieldsForServer(decisions) {
     const out = [];
@@ -5991,9 +6123,15 @@ ${lines.join("\n")}`;
     const head = text.split(",")[0].trim();
     return head.length >= 2 ? head : text;
   }
-  async function commitCombobox(row, value, candidates, readFirst, drill, place) {
+  async function commitCombobox(row, value, candidates, readFirst, drill, place, searchOnly) {
     const el = row.el;
     if (!el) return false;
+    if (searchOnly) {
+      candidates = [];
+      readFirst = null;
+      drill = null;
+      place = null;
+    }
     const shapes = dedupe([value].concat(candidates || []));
     const city = place && place.city && namesPlace(place.city, value) ? place.city : "";
     const usable = (nodes) => city ? nodes.filter((n) => placeRowOk(city, shapes, optionLabel(n))) : nodes;
@@ -6047,7 +6185,7 @@ ${lines.join("\n")}`;
             );
             options = await waitOutLoading(el, shapes, options);
           }
-          if (!options.length) {
+          if (!options.length && !searchOnly) {
             fireKey(input, "keydown", "Enter");
             fireKey(input, "keyup", "Enter");
             options = await waitForOptions2(el, TIMING.optionWaitMs);
@@ -6063,6 +6201,7 @@ ${lines.join("\n")}`;
         }
       }
       options = usable(options);
+      if (searchOnly) return await commitOwnRow(row, value, searchOnly.own || [], options);
       if (readFirst) {
         let labels = options.map((n) => optionLabel(n));
         let pick = pickReadFirst(readFirst, labels, isButton);
@@ -6126,6 +6265,54 @@ ${lines.join("\n")}`;
     } finally {
       dismissListbox(row.el);
     }
+  }
+  function ownRowIndex(value, own, labels) {
+    const norm3 = (s) => normalizeOptionText(s);
+    const words = (s) => norm3(s).split(" ").filter(Boolean);
+    const want = norm3(value);
+    const exact2 = want ? labels.findIndex((l) => norm3(l) === want) : -1;
+    if (exact2 >= 0) return exact2;
+    const mine = (own || []).map(norm3).filter(Boolean);
+    for (const o of mine) {
+      const i = labels.findIndex((l) => norm3(l) === o);
+      if (i >= 0) return i;
+    }
+    const holding = [];
+    labels.forEach((l, i) => {
+      const got = new Set(words(l));
+      if (mine.some((o) => o.split(" ").every((t) => got.has(t)))) holding.push(i);
+    });
+    if (holding.length) return holding.length === 1 ? holding[0] : -1;
+    if (/^others?\b/.test(want)) {
+      const others = [];
+      labels.forEach((l, i) => {
+        if (/^others?\b/.test(norm3(l))) others.push(i);
+      });
+      if (others.length === 1) return others[0];
+    }
+    return -1;
+  }
+  async function commitOwnRow(row, value, own, options) {
+    const labels = options.map((n) => optionLabel(n));
+    const i = ownRowIndex(value, own, labels);
+    if (i < 0) {
+      note("no row of theirs", `"${value}" listed ${labels.length}`);
+      reportDropdownFailure(row, value, options);
+      try {
+        setText(typableInput(row) || row.el, "", { blur: false });
+      } catch (e) {
+      }
+      return false;
+    }
+    const node = options[i];
+    try {
+      node.scrollIntoView({ block: "nearest" });
+    } catch (e) {
+    }
+    pressPointer(rowClickTarget(node, labels[i]));
+    if (await settlesTo(row, [labels[i]])) return true;
+    reportDropdownFailure(row, value, options);
+    return false;
   }
   function multiselectWidget(el) {
     if (!el || (el.tagName || "").toLowerCase() !== "select") return null;
@@ -6273,7 +6460,10 @@ ${lines.join("\n")}`;
       optionsMatched: (options || []).length,
       rowsOnPage: cells,
       rowsSkipped: (options || []).length ? void 0 : rowsRejected(doc),
-      firstOffered: (options || []).slice(0, 5).map((n) => optionLabel(n))
+      firstOffered: (options || []).slice(0, 5).map((n) => optionLabel(n)),
+      // More of what this search listed, for the resume pass's model (run.js
+      // searchesTried): a type-to-search box has no other list to show it.
+      offered: (options || []).slice(0, 15).map((n) => optionLabel(n)).filter(Boolean)
     };
   }
   function reportDropdownFailure(row, value, options) {
@@ -6919,6 +7109,7 @@ ${lines.join("\n")}`;
     }
     const pick = coerce(readFirst.stored, {
       kind: "combobox",
+      label: readFirst.label || "",
       options: labels,
       candidates: candidatesFor(readFirst.key, readFirst.stored, {}),
       candidateKey: readFirst.key,
@@ -7078,10 +7269,7 @@ ${lines.join("\n")}`;
     return same(y, read.y) && same(m, read.m) && same(d, read.d);
   }
   function isPhoneField(row) {
-    if (!row) return false;
-    const label = row.label || "";
-    if (/extension|\bext\b|device|type|code/i.test(label)) return false;
-    return row.hints && row.hints.type === "tel" || /\b(phone|mobile|telephone)\b/i.test(label);
+    return isPhoneNumberField(row);
   }
   function samePhone(wanted, shown) {
     const a = String(wanted || "").replace(/\D/g, "");
@@ -7196,7 +7384,8 @@ ${lines.join("\n")}`;
             decision.candidates,
             decision.readFirst,
             decision.drill,
-            decision.place
+            decision.place,
+            decision.searchOnly
           );
         }
         break;
@@ -7212,7 +7401,8 @@ ${lines.join("\n")}`;
           decision.candidates,
           decision.readFirst,
           decision.drill,
-          decision.place
+          decision.place,
+          decision.searchOnly
         );
         break;
       case "radio":
@@ -7250,6 +7440,7 @@ ${lines.join("\n")}`;
     if (isList) endTimeline(result.outcome);
     if (!result.ok && (row.kind === "combobox" || row.kind === "select") && !(decision.options && decision.options.length)) {
       let labels = row.seenOptions && row.seenOptions.length ? row.seenOptions : [];
+      const afterSearch = labels.length > 0 && !!(row.searchTrace && row.searchTrace.length);
       if (!labels.length) {
         const input = typableInput(row) || row.el;
         const after = reprobe(row);
@@ -7262,7 +7453,10 @@ ${lines.join("\n")}`;
           labels = [];
         }
       }
-      if (labels.length) decision.options = labels.map((label) => ({ value: label, label }));
+      if (labels.length) {
+        decision.options = labels.map((label) => ({ value: label, label }));
+        decision.optionsAfterSearch = afterSearch;
+      }
     }
     return result;
   }
@@ -8080,6 +8274,14 @@ ${lines.join("\n")}`;
   var MAX_DROPDOWNS_TO_OPEN = 25;
   var clock = startClock();
   var extensionReloaded = false;
+  var stopRequested = false;
+  function requestStop() {
+    stopRequested = true;
+  }
+  function stoppedRun(decisions) {
+    console.info("[TailorCV] autofill stopped by the person");
+    return { error: "stopped", decisions, counts: summarize(decisions) };
+  }
   function send(msg) {
     return new Promise((resolve2) => {
       try {
@@ -8211,6 +8413,35 @@ ${lines.join("\n")}`;
     }
     return out;
   }
+  var PAGE_MAX_ROWS = 150;
+  function pageRecord(decisions, meta) {
+    const cut = (s, n) => {
+      const t = String(s == null ? "" : s).replace(/\s+/g, " ").trim();
+      return t.length <= n ? t : `${t.slice(0, n - 1)}\u2026`;
+    };
+    const rows = [];
+    for (const d of decisions || []) {
+      if (!d || d.action === SKIP) continue;
+      const kind = d.kind || d.row && d.row.kind || "";
+      if (kind === "password") continue;
+      const value = d.shown || d.value || "";
+      if (looksSecret(value)) continue;
+      rows.push({
+        label: cut(d.label || "(unlabelled field)", 160),
+        value: cut(value, 200),
+        action: d.action || "",
+        source: d.source || "",
+        reason: cut(d.reason || "", 160),
+        byForm: !!d.byForm
+      });
+      if (rows.length >= PAGE_MAX_ROWS) break;
+    }
+    return {
+      key: String(meta && meta.key || ""),
+      title: cut(meta && meta.title || "", 80),
+      rows
+    };
+  }
   function pageBlockers(decisions) {
     const out = [];
     const seen = /* @__PURE__ */ new Set();
@@ -8242,15 +8473,27 @@ ${lines.join("\n")}`;
     return out;
   }
   var MAX_FORCED = 20;
-  async function forceAnswers(ctx, decisions, onProgress) {
-    const progress = typeof onProgress === "function" ? onProgress : () => {
-    };
+  function forceTargets(decisions) {
     const isEmpty = (d) => {
       const now2 = reprobe(d.row);
       return !!now2 && !now2.filled;
     };
     const knownAnswer = (d) => !!(d.value && d.source === "profile" && multiselectWidget(d.row.el));
-    const targets = pageBlockers(decisions).map((b) => b.decision).filter((d) => d.row && d.row.kind !== "file" && d.row.kind !== "tile" && !d.slot && !d.knownEmpty && !d.sensitive && !d.noServer && !classifySensitive(d.label, d.employer) && !isNeverFill(d.label) && isEmpty(d) && !knownAnswer(d)).slice(0, MAX_FORCED);
+    const blockers = pageBlockers(decisions).map((b) => b.decision);
+    const failed = (decisions || []).filter((d) => d && d.row && d.outcome && d.outcome !== "ok" && !blockers.includes(d));
+    return blockers.concat(failed).filter((d) => d.row && d.row.kind !== "file" && d.row.kind !== "tile" && !d.slot && !d.knownEmpty && !d.sensitive && !d.noServer && !classifySensitive(d.label, d.employer) && !isNeverFill(d.label) && isEmpty(d) && !knownAnswer(d)).slice(0, MAX_FORCED);
+  }
+  var MAX_SEARCH_STEPS = 4;
+  function searchesTried(row) {
+    return (row && row.searchTrace || []).filter((s) => s && s.typed).slice(0, MAX_SEARCH_STEPS).map((s) => {
+      const found = (s.offered || s.firstOffered || []).filter(Boolean);
+      return `"${String(s.typed).slice(0, 80)}" \u2192 ${found.length ? found.join(" | ") : "nothing"}`.slice(0, 600);
+    });
+  }
+  async function forceAnswers(ctx, decisions, onProgress) {
+    const progress = typeof onProgress === "function" ? onProgress : () => {
+    };
+    const targets = forceTargets(decisions);
     if (!targets.length) return { forced: 0 };
     for (const d of targets) {
       if (d.kind === "combobox" && !(d.options && d.options.length)) {
@@ -8258,20 +8501,29 @@ ${lines.join("\n")}`;
         if (labels.length) {
           d.row.options = labels.map((l) => ({ value: l, label: l }));
           d.options = d.row.options;
+          d.optionsAfterSearch = typedInto(d.row);
         }
       }
     }
-    const fields = targets.map((d) => ({
-      i: decisions.indexOf(d),
-      label: d.block ? `${d.label} (${d.block})` : d.label,
-      kind: d.kind,
-      required: true,
-      sensitive: false,
-      recallOnly: false,
-      compose: false,
-      documentSlot: null,
-      options: (d.options || []).map((o) => typeof o === "string" ? o : o.label).filter(Boolean).slice(0, 300)
-    }));
+    const searchBoxes = /* @__PURE__ */ new Set();
+    const fields = targets.map((d) => {
+      const options = d.optionsAfterSearch ? [] : (d.options || []).map((o) => typeof o === "string" ? o : o.label).filter(Boolean).slice(0, 300);
+      const searched = d.kind === "combobox" && !options.length ? searchesTried(d.row) : [];
+      if (searched.length) searchBoxes.add(d);
+      return {
+        i: decisions.indexOf(d),
+        label: d.block ? `${d.label} (${d.block})` : d.label,
+        kind: d.kind,
+        required: !!d.row.required,
+        sensitive: false,
+        recallOnly: false,
+        compose: false,
+        documentSlot: null,
+        options,
+        // A list that shows nothing until typed into: what the searches found.
+        searched
+      };
+    });
     const res = await send({
       type: "AF_PLAN",
       payload: {
@@ -8285,20 +8537,30 @@ ${lines.join("\n")}`;
         fields
       }
     });
-    if (res.error) return { error: res.error };
+    if (res.error) {
+      console.info(`[TailorCV] resume pass: sent ${targets.length} (${targets.map((d) => d.label).join(", ")}) \u2014 request failed: ${res.error}`);
+      return { error: res.error };
+    }
     const answers = res.data && res.data.answers || {};
     const answered = [];
+    const rawOf = /* @__PURE__ */ new Map();
     for (const d of targets) {
       const a = answers[String(decisions.indexOf(d))];
       if (!a || !String(a.value || "").trim()) continue;
+      rawOf.set(d, String(a.value));
       const typed = d.kind === "text" || d.kind === "textarea";
       const value = typed ? coerce(String(a.value), d.row) : String(a.value);
       if (value === null) continue;
+      if (searchBoxes.has(d)) {
+        const own = d.source !== "ai_forced" && d.value ? [String(d.value)].concat((d.candidates || []).map(String)) : [];
+        d.searchOnly = { own: own.filter((s) => s.trim()) };
+      }
       d.value = value;
       d.action = FILL;
       d.source = "ai_forced";
       d.confidence = Number(a.confidence) || 0.6;
       d.candidates = [];
+      if (d.readFirst) d.readFirst = { key: "", stored: value };
       d.reason = ctx && ctx.resumePass ? "best answer from your resume \u2014 check it" : "best answer from your resume, so auto-apply could continue \u2014 check it";
       answered.push(d);
     }
@@ -8309,8 +8571,40 @@ ${lines.join("\n")}`;
       } finally {
         watchUserEdits(findForm(), null);
       }
+      handBackFailed(answered);
     }
-    return { forced: answered.length };
+    logResumePass(fields, targets, rawOf, answered);
+    return { forced: answered.filter((d) => d.action === FILL).length };
+  }
+  function logResumePass(fields, targets, rawOf, answered) {
+    try {
+      const short = (s, n) => {
+        const t = String(s == null ? "" : s);
+        return t.length > n ? `${t.slice(0, n - 1)}\u2026` : t;
+      };
+      const sent = targets.map((d, k) => {
+        const f = fields[k] || {};
+        const seen = f.options && f.options.length ? `options: ${short(f.options.join(" | "), 80)}` : f.searched && f.searched.length ? `search box: ${short(f.searched.join(" ; "), 80)}` : "typed";
+        return `  ${f.required ? "required" : "optional"}  ${short(d.label, 60)}  [${seen}]`;
+      });
+      const got = answered.map((d) => {
+        const raw = rawOf.get(d);
+        const shaped = String(d.value) !== raw ? ` \u2192 written as "${short(d.value, 40)}"` : "";
+        return `  "${short(raw, 40)}"${shaped} \u2192 ${d.outcome || "not written"}  ${short(d.label, 60)}`;
+      });
+      const none = targets.filter((d) => !answered.includes(d)).map((d) => {
+        const raw = rawOf.get(d);
+        return `  ${short(d.label, 60)}${raw ? `  (answered "${short(raw, 40)}", which does not fit this field)` : ""}`;
+      });
+      console.info([
+        `[TailorCV] resume pass: sent ${targets.length}, answered ${answered.length}`,
+        "sent:",
+        ...sent,
+        ...got.length ? ["answered:", ...got] : [],
+        ...none.length ? ["no answer:", ...none] : []
+      ].join("\n"));
+    } catch (e) {
+    }
   }
   function askBlockField(ctx) {
     return async (row, entryText, options) => {
@@ -8355,6 +8649,7 @@ ${lines.join("\n")}`;
     clock = startClock();
     clearTimelines();
     extensionReloaded = false;
+    stopRequested = false;
     ctx = Object.assign({}, ctx, {
       jobCountry: await jobCountry(globalThis.location.href),
       jobCompany: visaEmployer(globalThis.location.href, ctx && ctx.jobCompany)
@@ -8375,6 +8670,7 @@ ${lines.join("\n")}`;
       state.origin = globalThis.location.origin;
     }
     attachedThisRun.clear();
+    resumeUsed = { kind: "", fallback: "" };
     const isSf = form.ats === "successfactors" || detectAts(globalThis.location.href) === "successfactors";
     const sfDocuments = isSf ? await clock.time("documents", () => attachSfDocuments(ctx, progress)) : [];
     if (sfDocuments.length) clock.quiet(await waitForQuiet(globalThis.document.body));
@@ -8413,6 +8709,7 @@ ${lines.join("\n")}`;
       clock.add("documents", clock.now() - docsStart);
     }
     decisions = sfDocuments.concat(decisions);
+    if (stopRequested) return stoppedRun(decisions);
     const jobs = ctx && ctx.facts && ctx.facts.workExperience || [];
     const expSection = jobs.length ? isSf ? sfExperienceSection() : experienceSection() : null;
     const schools = ctx && ctx.facts && ctx.facts.educationEntries || [];
@@ -8425,6 +8722,7 @@ ${lines.join("\n")}`;
     }
     const fieldRows = rows.filter((r) => r.kind !== "file" && !inRepeater(r));
     decisions = decisions.concat(await fillInTwoWaves(await planFor(fieldRows, ctx, progress), ctx, progress));
+    if (stopRequested) return stoppedRun(decisions);
     const sfRows = rows.filter((r) => r.kind !== "file" && inRepeatingRow(r) && !inSection(expSection, r) && !inSection(eduSection, r));
     if (sfRows.length) {
       decisions = decisions.concat(decide(sfRows, ctx, null, state).map((d) => {
@@ -8441,6 +8739,7 @@ ${lines.join("\n")}`;
         return d;
       }));
     }
+    if (stopRequested) return stoppedRun(decisions);
     if (expSection) {
       await clock.time("experience", async () => {
         clock.quiet(await waitForQuiet(form.root));
@@ -8459,6 +8758,7 @@ ${lines.join("\n")}`;
         d.reason = "filled by the form from your resume \u2014 check it";
       }
     }
+    if (stopRequested) return stoppedRun(decisions);
     await redecideFailedSaved(decisions, ctx, progress);
     const repairStart = clock.now();
     await repairSweeps(decisions, ctx, progress);
@@ -8466,6 +8766,7 @@ ${lines.join("\n")}`;
     const revealStart = clock.now();
     let revealed = 0;
     while (revealed < MAX_REVEAL_ROUNDS) {
+      if (stopRequested) return stoppedRun(decisions);
       const before = new Set(rows.map((r) => r.key));
       clock.quiet(await waitForQuiet(form.root));
       const fresh = describeFields(findForm() || form);
@@ -8478,20 +8779,24 @@ ${lines.join("\n")}`;
       revealed++;
       progress("scanning", { detail: `${added.length} new field(s) appeared` });
       const extra = await fillInTwoWaves(await planFor(added, ctx, progress), ctx, progress);
+      if (stopRequested) return stoppedRun(decisions.concat(extra));
       await redecideFailedSaved(extra, ctx, progress);
       await repairSweeps(extra, ctx, progress);
       decisions = decisions.concat(extra);
       rows = fresh;
     }
     clock.add("reveal", clock.now() - revealStart);
+    if (stopRequested) return stoppedRun(decisions);
     if (hasTiles) {
       const tiled = await clock.time("tiles", () => fillProfileTiles(ctx, progress));
       decisions = decisions.concat(tiled);
     }
+    if (stopRequested) return stoppedRun(decisions);
     await clock.time("refill", () => refillCleared(decisions, progress, form.root));
     handBackFailed(decisions);
     await clock.time("reread_options", () => rereadEmptyLists(decisions));
-    if (ctx && ctx.resumePass && pageBlockers(decisions).length) {
+    if (stopRequested) return stoppedRun(decisions);
+    if (ctx && ctx.resumePass && forceTargets(decisions).length) {
       progress("resume", {});
       const forced = await clock.time("resume_pass", () => forceAnswers(ctx, decisions, progress));
       if (forced && forced.error) console.warn("[TailorCV] resume pass failed \u2014", forced.error);
@@ -8512,7 +8817,10 @@ ${lines.join("\n")}`;
       extensionReloaded,
       page: state.page,
       opaqueHosts: form.opaqueHosts || 0,
-      ats: form.ats
+      ats: form.ats,
+      // Which resume went up on this page: 'tailored', 'base', or '' (none did).
+      resumeUsed: resumeUsed.kind,
+      resumeFallback: resumeUsed.fallback
     };
   }
   var JOB_COUNTRY_WAIT_MS = 3e3;
@@ -8549,6 +8857,7 @@ ${lines.join("\n")}`;
         if (d.row && isPhoneRow(d.row)) {
           const alt = alternatePhone(d.value, ctx);
           if (d.row.hasCountryWidget && String(alt).startsWith("+")) continue;
+          if (d.row.hints && d.row.hints.type === "number" && String(alt).startsWith("+")) continue;
           if (alt && alt !== d.value) d.value = alt;
           continue;
         }
@@ -8571,9 +8880,7 @@ ${lines.join("\n")}`;
     }
   }
   function isPhoneRow(row) {
-    const label = row.label || "";
-    if (/extension|\bext\b|device|type|code/i.test(label)) return false;
-    return row.hints && row.hints.type === "tel" || /\b(phone|mobile)\b/i.test(label);
+    return isPhoneNumberField(row);
   }
   function applicationKey() {
     const loc = globalThis.location;
@@ -8686,8 +8993,12 @@ ${lines.join("\n")}`;
       if (labels.length) {
         d.row.options = labels.map((l) => ({ value: l, label: l }));
         d.options = d.row.options;
+        d.optionsAfterSearch = typedInto(d.row);
       }
     }
+  }
+  function typedInto(row) {
+    return !!(row && row.searchTrace && row.searchTrace.length);
   }
   async function planFor(rows, ctx, progress) {
     let decisions = decide(rows, ctx, null, state);
@@ -8739,6 +9050,7 @@ ${lines.join("\n")}`;
     if (!plan.server) return local;
     progress("thinking");
     const answered = await clock.time("server_wait", () => plan.server);
+    if (stopRequested) return local;
     const wroteLocally = new Set(decisionsToWrite(local));
     const merged = answered.map((d, i) => wroteLocally.has(local[i]) ? local[i] : d);
     merged.serverError = answered.serverError;
@@ -8766,7 +9078,7 @@ ${lines.join("\n")}`;
       done2++;
       const fieldStart = clock.now();
       if (d.action === DOCUMENT) {
-        const result2 = await attachDocument(d, ctx);
+        const result2 = await attachDocument(d, ctx, progress);
         clock.field({ label: d.label, kind: "file", ms: clock.now() - fieldStart, outcome: result2.ok ? "ok" : "failed" });
         d.outcome = result2.ok ? "ok" : "failed";
         d.shown = result2.shown || "";
@@ -8876,16 +9188,22 @@ ${lines.join("\n")}`;
     }
   }
   var attachedThisRun = /* @__PURE__ */ new Set();
-  async function attachDocument(decision, ctx) {
+  var resumeUsed = { kind: "", fallback: "" };
+  async function attachDocument(decision, ctx, progress) {
     const slot = decision.slot;
     if (slot && attachedThisRun.has(slot)) {
       console.info(`[TailorCV] ${slot} already attached this run \u2014 skipping "${decision.label}"`);
       return { ok: true, shown: "already attached" };
     }
     console.info(`[TailorCV] attaching ${slot || "a document"} to "${decision.label}"`);
-    const res = await send({ type: "AF_GET_RESUME_FILE", doc: slot });
+    const tailored = slot === "resume" && ctx && ctx.resumeId ? String(ctx.resumeId) : "";
+    if (tailored && ctx.resumePending && typeof progress === "function") progress("tailoring", {});
+    const res = await send(tailored ? { type: "AF_GET_RESUME_FILE", doc: slot, resumeId: tailored } : { type: "AF_GET_RESUME_FILE", doc: slot });
     if (res.error || !res.data || !res.data.base64) {
       return { ok: false, shown: "" };
+    }
+    if (slot === "resume") {
+      resumeUsed = { kind: res.data.tailored ? "tailored" : "base", fallback: res.data.fallback || "" };
     }
     const { base64, filename, mime } = res.data;
     let file;
@@ -9261,7 +9579,9 @@ ${lines.join("\n")}`;
       ${quotaOut ? `
         <div class="tcv-af-note">
           You've used your free autofills. <a href="#" id="tcvAfUpgrade">Upgrade to Pro \u2192</a>
-        </div>` : `
+        </div>` : handlers.onAgentContinue ? `
+        <button class="tcv-btn tcv-btn-start tcv-btn-cta" id="tcvAfAgentContinueBtn">Continue with agent <span aria-hidden="true">\u25B8</span></button>
+        <button class="tcv-btn tcv-btn-outline-accent" id="tcvAfFillBtn">${page > 1 ? "Autofill this page" : "Autofill this application"}</button>` : `
         <button class="tcv-btn tcv-btn-start tcv-btn-cta" id="tcvAfFillBtn">${page > 1 ? "Autofill this page" : "Autofill this application"} <span aria-hidden="true">\u25B8</span></button>
         ${handlers.onAgent && !(form && (form.ats === "workday" || form.ats === "oracle")) ? `
         <button class="tcv-btn tcv-btn-outline-accent" id="tcvAfAgentBtn">\u23E9 Apply with agent</button>` : form && (form.ats === "workday" || form.ats === "oracle") && handlers.onAutoApply ? `
@@ -9274,6 +9594,11 @@ ${lines.join("\n")}`;
     if (auto) auto.addEventListener("click", () => handlers.onAutoApply());
     const agent = body.querySelector("#tcvAfAgentBtn");
     if (agent) agent.addEventListener("click", () => handlers.onAgent());
+    const agentGo = body.querySelector("#tcvAfAgentContinueBtn");
+    if (agentGo) agentGo.addEventListener("click", () => {
+      agentGo.disabled = true;
+      handlers.onAgentContinue();
+    });
     const tailor = body.querySelector("#tcvAfTailorBtn");
     if (tailor) tailor.addEventListener("click", (e) => {
       e.preventDefault();
@@ -9296,8 +9621,12 @@ ${lines.join("\n")}`;
     const counts = decisions.length ? summarize(decisions) : result.counts || {};
     const filled = (counts[FILL] || 0) + (counts[DOCUMENT] || 0);
     const byForm = decisions.filter((d) => d.byForm).length;
+    const still = wasDone(body);
+    const auto = handlers.auto || null;
+    const doneFirst = !!(auto && auto.state === "done");
     body.innerHTML = `
     <div class="tcv-af-panel">
+      ${doneFirst ? autoBannerHtml(auto, decisions, still) : ""}
       ${summaryHtml(filled, decisions.length, [
       byForm ? pill("review", `${byForm} from your resume`) : "",
       counts[SUGGEST] ? pill("review", `${counts[SUGGEST]} to review`) : "",
@@ -9305,13 +9634,15 @@ ${lines.join("\n")}`;
       counts[PROFILE] ? pill("ask", `${counts[PROFILE]} for your profile`) : ""
     ])}
       ${result.page > 1 ? `<div class="tcv-source">Page ${esc(result.page)} of this application</div>` : ""}
-      ${autoBannerHtml(handlers.auto, decisions)}
+      ${doneFirst ? "" : autoBannerHtml(auto, decisions, still)}
       <button class="tcv-btn tcv-btn-start" id="tcvAfRerun"><svg class="tcv-ico" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 11-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>Autofill this page</button>
       ${result.serverError ? `<div class="tcv-af-note">${esc(result.serverError)}</div>` : ""}
       ${result.opaqueHosts ? `<div class="tcv-af-note tcv-af-note-quiet">
         ${esc(result.opaqueHosts)} field group(s) on this page are built in a way
         we can't read \u2014 check those by hand.</div>` : ""}
       <div id="tcvAfBody">${GROUPS.map((g) => groupHtml(g, decisions)).join("")}</div>
+      ${auto && auto.pages ? earlierPagesHtml(auto.pages, auto.currentKey) : ""}
+      ${auto && auto.steps && auto.steps.length ? stepsFoldHtml(auto.steps) : ""}
       ${handlers.onNext ? `<div class="tcv-af-next-bar">
         <button class="tcv-btn tcv-btn-start tcv-btn-cta" id="tcvAfNext">Continue to the next page <span aria-hidden="true">\u25B8</span></button>
       </div>` : ""}
@@ -9337,7 +9668,7 @@ ${lines.join("\n")}`;
     bindLink(body, "#tcvAfEditProfile", handlers.onOpenProfile);
     if (decisions.length && decisions[0].row) highlight(decisions);
   }
-  function autoBannerHtml(auto, decisions) {
+  function autoBannerHtml(auto, decisions, still) {
     if (!auto) return "";
     const blockers = auto.blockers || [];
     const list = blockers.length ? `<ul class="tcv-af-auto-list">${blockers.map((b) => {
@@ -9347,7 +9678,8 @@ ${lines.join("\n")}`;
     const title = auto.state === "done" ? "\u2713 Ready to submit" : auto.state === "paused" ? `\u23F8 Auto-apply paused${blockers.length ? ` \u2014 ${blockers.length} field${blockers.length === 1 ? "" : "s"} need${blockers.length === 1 ? "s" : ""} you` : ""}` : "Auto-apply stopped";
     return `
     <div class="tcv-af-auto tcv-af-auto-${esc(auto.state || "paused")}" id="tcvAfAuto">
-      <div class="tcv-af-auto-title">${esc(title)}</div>
+      ${cardTitle(auto.state === "done", title, still)}
+      ${auto.job && auto.job.role ? `<div class="tcv-af-auto-msg tcv-agent-job">${esc(auto.job.role)}${auto.job.company ? ` \xB7 ${esc(auto.job.company)}` : ""}</div>` : ""}
       ${auto.message ? `<div class="tcv-af-auto-msg">${esc(auto.message)}</div>` : ""}
       ${list}
       ${auto.state === "paused" ? `
@@ -9538,17 +9870,86 @@ ${lines.join("\n")}`;
     body.innerHTML = `
     <div class="tcv-af-panel tcv-af-scan">
       ${SCAN_DOC}
-      <div class="tcv-af-scan-title">${auto ? `AI is applying \xB7 page ${esc(auto.page || 1)}` : "AI is scanning this page"}</div>
+      <div class="tcv-af-scan-title">${auto && auto.page ? `AI is applying \xB7 page ${esc(auto.page)}` : "AI is scanning this page"}</div>
       <div class="tcv-af-scan-sub" id="tcvAfPhase">${esc(phase || "Reading the form\u2026")}</div>
-      ${auto && auto.onStop ? `<button class="tcv-btn tcv-btn-outline-accent" id="tcvAfAutoStop">Stop after this page</button>` : ""}
+      ${auto && auto.onStop ? `<button class="tcv-btn tcv-btn-outline-accent" id="tcvAfAutoStop">${esc(auto.stopLabel || "Stop after this page")}</button>` : ""}
     </div>`;
     const stop = body.querySelector("#tcvAfAutoStop");
     if (stop) {
       stop.addEventListener("click", () => {
         stop.disabled = true;
-        stop.textContent = "Stopping after this page\u2026";
+        stop.textContent = auto.stoppingLabel || "Stopping after this page\u2026";
         auto.onStop();
       });
+    }
+  }
+  function stepsHtml(steps) {
+    if (!steps || !steps.length) return "";
+    return `<ol class="tcv-agent-steps">${steps.map((s) => `
+        <li><span class="tcv-agent-step-icon" aria-hidden="true">${esc(AGENT_ICON[s.kind] || "\xB7")}</span>
+          <span>${esc(s.label)}${s.detail ? `<span class="tcv-agent-step-why">${esc(s.detail)}</span>` : ""}</span></li>`).join("")}
+      </ol>`;
+  }
+  function stepsFoldHtml(steps) {
+    return `
+      <details class="tcv-af-fold tcv-agent-steps-fold">
+        <summary>How the agent got here (${steps.length} step${steps.length === 1 ? "" : "s"})</summary>
+        ${stepsHtml(steps)}
+      </details>`;
+  }
+  function earlierPagesHtml(pages, currentKey) {
+    const list = (pages || []).map((p, i) => ({ p, n: i + 1 })).filter((x) => x.p && x.p.key !== currentKey);
+    if (!list.length) return "";
+    return `
+      <div class="tcv-af-pages">
+        <div class="tcv-af-group-title">Earlier pages \xB7 ${list.length}</div>
+        ${list.reverse().map(({ p, n }) => pageFoldHtml(p, n)).join("")}
+      </div>`;
+  }
+  function pageFoldHtml(page, n) {
+    const rows = page.rows || [];
+    const filled = rows.filter((r) => r.action === FILL || r.action === DOCUMENT).length;
+    const review = rows.filter((r) => r.action === SUGGEST || r.byForm).length;
+    const need = rows.filter((r) => r.action === ASK || r.action === PROFILE).length;
+    const groups = GROUPS.map((g) => {
+      const mine = rows.filter(g.match || ((r) => r.action === g.action && !(g.action === FILL && r.byForm)));
+      if (!mine.length) return "";
+      return `
+          <div class="tcv-af-group tcv-af-group-${esc(g.badge)}">
+            <div class="tcv-af-group-title">${esc(g.title)} \xB7 ${mine.length}</div>
+            ${mine.map((r) => `
+            <div class="tcv-af-row tcv-af-row-past">
+              <div class="tcv-af-row-head">
+                <span class="tcv-af-badge tcv-af-${esc(g.badge)}">${esc(g.icon)}</span>
+                <span class="tcv-af-row-label">${esc(r.label)}</span>
+              </div>
+              ${r.value ? `<div class="tcv-af-row-value">${esc(r.value)}</div>` : ""}
+              ${r.source ? `<div class="tcv-af-row-src">from ${esc(SOURCE_LABEL[r.source] || r.source)}</div>` : r.reason ? `<div class="tcv-af-row-src">${esc(r.reason)}</div>` : ""}
+            </div>`).join("")}
+          </div>`;
+    }).join("");
+    return `
+        <details class="tcv-af-fold tcv-af-page-fold">
+          <summary>Page ${esc(n)}${page.title ? ` \u2014 ${esc(page.title)}` : ""} \xB7 ${esc(filled)} filled${review ? ` <span class="tcv-af-summary-pill tcv-af-review">${esc(review)} to review</span>` : ""}${need ? ` <span class="tcv-af-summary-pill tcv-af-ask">${esc(need)} need you</span>` : ""}</summary>
+          ${groups}
+          <div class="tcv-af-note tcv-af-note-quiet">To change one, go Back to this page on the form.</div>
+        </details>`;
+  }
+  function doneTick(still) {
+    return `<svg class="tcv-done-tick${still ? " tcv-done-tick-still" : ""}" viewBox="0 0 56 56" width="32" height="32" aria-hidden="true" focusable="false">
+      <circle class="tcv-done-tick-disc" cx="28" cy="28" r="24.23"/>
+      <path class="tcv-done-tick-mark" d="M18.39 27.17 26.2 33.88 40.73 18.99" pathLength="100"/>
+    </svg>`;
+  }
+  function cardTitle(done2, text, still) {
+    if (!done2) return `<div class="tcv-af-auto-title">${esc(text)}</div>`;
+    return `<div class="tcv-af-auto-title tcv-af-auto-title-done">${doneTick(still)}<span>${esc(text.replace(/^✓\s*/, ""))}</span></div>`;
+  }
+  function wasDone(body) {
+    try {
+      return !!(body && body.querySelector(".tcv-af-auto-done"));
+    } catch (e) {
+      return false;
     }
   }
   var AGENT_TITLE = {
@@ -9577,11 +9978,12 @@ ${lines.join("\n")}`;
     const job = run && run.job || {};
     const live = state2 === "running" || state2 === "filling";
     const blockers = run && run.blockers || [];
+    const still = wasDone(body);
     body.innerHTML = `
     <div class="tcv-af-panel">
       <div class="tcv-af-auto tcv-af-auto-${esc(state2 === "filling" ? "running" : state2)}" id="tcvAgentCard">
-        <div class="tcv-af-auto-title">${esc(AGENT_TITLE[state2] || AGENT_TITLE.running)}</div>
-        ${job.role ? `<div class="tcv-af-auto-msg">${esc(job.role)}${job.company ? ` \xB7 ${esc(job.company)}` : ""}</div>` : ""}
+        ${cardTitle(state2 === "done", AGENT_TITLE[state2] || AGENT_TITLE.running, still)}
+        ${job.role ? `<div class="tcv-af-auto-msg tcv-agent-job">${esc(job.role)}${job.company ? ` \xB7 ${esc(job.company)}` : ""}</div>` : ""}
         ${run && run.message ? `<div class="tcv-af-auto-msg" id="tcvAgentMsg">${esc(run.message)}</div>` : ""}
         ${blockers.length ? `<ul class="tcv-af-auto-list">${blockers.map((b) => `<li>${esc(b)}</li>`).join("")}</ul>` : ""}
         ${state2 === "paused" ? `
@@ -9593,10 +9995,8 @@ ${lines.join("\n")}`;
             <button class="tcv-btn tcv-btn-outline-accent" id="tcvAgentStop">Stop</button>
           </div>` : ""}
       </div>
-      ${steps.length ? `<ol class="tcv-agent-steps">${steps.map((s) => `
-        <li><span class="tcv-agent-step-icon" aria-hidden="true">${esc(AGENT_ICON[s.kind] || "\xB7")}</span>
-          <span>${esc(s.label)}${s.detail ? `<span class="tcv-agent-step-why">${esc(s.detail)}</span>` : ""}</span></li>`).join("")}
-      </ol>` : ""}
+      ${state2 === "done" && run && run.pages && run.pages.length ? earlierPagesHtml(run.pages, "") : ""}
+      ${stepsHtml(steps)}
       <div class="tcv-af-note tcv-af-note-quiet">
         The agent never submits. It stops at the review page, and you click Submit.
       </div>
@@ -9626,7 +10026,8 @@ ${lines.join("\n")}`;
     thinking: "Working out the answers\u2026",
     filling: "Filling the form\u2026",
     repairing: "Fixing what didn\u2019t take\u2026",
-    resume: "Answering the required questions left, from your resume\u2026"
+    resume: "Answering the required questions left, from your resume\u2026",
+    tailoring: "Finishing your tailored resume for this job\u2026"
   };
 
   // src/autofill/capture.js
@@ -10241,6 +10642,7 @@ ${lists.join("\n")}` : "");
     easyApply: "This job uses LinkedIn Easy Apply. The agent only handles applications on the company\u2019s own site \u2014 fill this one on LinkedIn.",
     typePassword: "Type a password for your new account (in both boxes if asked), then press Continue \u2014 the agent creates the account.",
     signIn: "Sign in on this page, then press Continue.",
+    signInOrCreate: "Sign in here if you already have an account. No account yet? Press Continue and I\u2019ll create one.",
     code: "Enter the verification code you were sent, then press Continue.",
     steps: `Stopped after ${MAX_STEPS} steps \u2014 check where the application is, then press Continue.`,
     time: "This application has been running for 20 minutes \u2014 check where it is, then press Continue.",
@@ -10362,6 +10764,10 @@ ${lists.join("\n")}` : "");
           ats: form.ats
         } : { found: false };
       }
+      // The agent's Stop, for a fill running in this frame (AF_FRAME_APPLY).
+      case "AF_FRAME_STOP":
+        requestStop();
+        return { ok: true };
       case "AF_FRAME_APPLY": {
         const result = await runAutofill(msg.ctx, null);
         lastRunDecisions = result.decisions || [];
@@ -10373,7 +10779,18 @@ ${lists.join("\n")}` : "");
           opaqueHosts: result.opaqueHosts,
           serverError: result.serverError,
           timing: result.timing,
+          resumeUsed: result.resumeUsed,
+          resumeFallback: result.resumeFallback,
           decisions: lastRunDecisions.map(serializeDecision),
+          // Read here, where the fields are: the copies above have no element,
+          // so the top frame's pageBlockers saw none and the agent called an
+          // embedded form with an empty required question filled (Databricks,
+          // Dec 2026). After the resume pass, which the run itself makes.
+          blockers: pageBlockers(lastRunDecisions).map((b) => ({
+            label: b.label,
+            reason: b.reason,
+            index: lastRunDecisions.indexOf(b.decision)
+          })),
           learnable: learnableAnswers(lastRunDecisions).map((l) => ({
             key: l.key,
             question: l.question,
@@ -10437,8 +10854,10 @@ ${lists.join("\n")}` : "");
       watchUserEdits,
       stopWatchingUserEdits,
       pageBlockers,
+      pageRecord,
       waitForQuiet,
       forceAnswers,
+      requestStop,
       press,
       // Inspection, for the panel and for debugging a page by hand.
       capturePageStructure,

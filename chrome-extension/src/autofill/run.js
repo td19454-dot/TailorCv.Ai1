@@ -31,7 +31,7 @@ import { decide, coerce, fieldsForServer, summarize, jobCountryFromUrl, visaEmpl
 import { countryOf } from './countries.js';
 import { applyDecision, attachFile, dropFile, findDropZone, fileFromBase64, settlesTo, setText, heldNow, multiselectWidget } from './write.js';
 import { questionSignature, isNeverFill, looksSecret, classifySensitive, splitPhone,
-  STORABLE_SENSITIVE } from './match.js';
+  STORABLE_SENSITIVE, isPhoneNumberField } from './match.js';
 
 /** May this question's answer go to the answer store? (match_guard.is_never_store) */
 function storable(label, sensitive, employer) {
@@ -56,6 +56,23 @@ let clock = startClock();
 
 // This run lost the extension: it was reloaded, and this tab kept the old script.
 let extensionReloaded = false;
+
+// The agent's Stop, pressed while a run is under way. Checked between the run's
+// stages (after the documents, after each wave, before the repairs, the reveal
+// rounds and the resume pass), never per field: a batch being written finishes,
+// and nothing after it starts. Cleared when the next run begins.
+let stopRequested = false;
+
+/** Stop the run under way at its next stage. */
+export function requestStop() {
+  stopRequested = true;
+}
+
+/** What a stopped run returns: what it wrote so far, under error 'stopped'. */
+function stoppedRun(decisions) {
+  console.info('[TailorCV] autofill stopped by the person');
+  return { error: 'stopped', decisions, counts: summarize(decisions) };
+}
 
 /** Messages to the background worker. */
 function send(msg) {
@@ -235,6 +252,45 @@ export function learnableAnswers(decisions) {
   return out;
 }
 
+const PAGE_MAX_ROWS = 150;
+
+/**
+ * One page's answers as plain data, for the agent's finished screen: what was
+ * asked, what went in, and where it came from. The page's own script is gone
+ * once the form moves on, so the agent's worker keeps this record instead (see
+ * src/agent/background.js, 'page_answers'). Reads only label / value / action
+ * / source / reason, so an embedded form's copies (no element) work too.
+ * Never a skipped field, and never a password or anything that looks secret.
+ */
+export function pageRecord(decisions, meta) {
+  const cut = (s, n) => {
+    const t = String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
+    return t.length <= n ? t : `${t.slice(0, n - 1)}…`;
+  };
+  const rows = [];
+  for (const d of decisions || []) {
+    if (!d || d.action === SKIP) continue;
+    const kind = d.kind || (d.row && d.row.kind) || '';
+    if (kind === 'password') continue;
+    const value = d.shown || d.value || '';
+    if (looksSecret(value)) continue;
+    rows.push({
+      label: cut(d.label || '(unlabelled field)', 160),
+      value: cut(value, 200),
+      action: d.action || '',
+      source: d.source || '',
+      reason: cut(d.reason || '', 160),
+      byForm: !!d.byForm,
+    });
+    if (rows.length >= PAGE_MAX_ROWS) break;
+  }
+  return {
+    key: String((meta && meta.key) || ''),
+    title: cut((meta && meta.title) || '', 80),
+    rows,
+  };
+}
+
 /**
  * What stops this page from being sent on, read from the page as it is NOW
  * (the person may have fixed things by hand since the run).
@@ -288,15 +344,16 @@ export function pageBlockers(decisions) {
 const MAX_FORCED = 20;
 
 /**
- * Auto-apply's second pass on a page: the required fields still empty, sent
- * back with `force` so the model answers them (from the resume) instead of
- * skipping — a skipped required question stopped the whole run. Never a
- * sensitive question, a never-fill one, an upload, or a field the profile names
- * but holds nothing for (an invented middle name is worse than a pause).
- * Answers are written and marked to be checked. Returns { forced } or { error }.
+ * What the second pass answers: the required fields still empty (pageBlockers),
+ * and any answer — profile, saved or AI — that would not go into the form and
+ * left its field empty, required or not. "Do you have more than 3+ years of
+ * experience?" took the profile's "2" against Yes / No, refused it, and was
+ * never shown to the model, which would have read the resume and said No
+ * (Databricks, Dec 2026). Never a sensitive question, a never-fill one, an
+ * upload, or a field the profile names but holds nothing for (an invented
+ * middle name is worse than a pause).
  */
-export async function forceAnswers(ctx, decisions, onProgress) {
-  const progress = typeof onProgress === 'function' ? onProgress : () => {};
+export function forceTargets(decisions) {
   // Still EMPTY, and not one kept from the model (noServer). A filled field the
   // form flags is no question for it: SuccessFactors flags every picklist opened
   // while empty and clears that later, and those filled ones took the places
@@ -305,9 +362,35 @@ export async function forceAnswers(ctx, decisions, onProgress) {
   // Nor a profile answer a search-box widget has no row for: the model filled
   // Employer Name with the company being applied to (HDFC, Nov 2026).
   const knownAnswer = d => !!(d.value && d.source === 'profile' && multiselectWidget(d.row.el));
-  const targets = pageBlockers(decisions).map(b => b.decision).filter(d =>
+  const blockers = pageBlockers(decisions).map(b => b.decision);
+  const failed = (decisions || []).filter(d => d && d.row && d.outcome && d.outcome !== 'ok'
+    && !blockers.includes(d));
+  return blockers.concat(failed).filter(d =>
     d.row && d.row.kind !== 'file' && d.row.kind !== 'tile' && !d.slot && !d.knownEmpty && !d.sensitive && !d.noServer
     && !classifySensitive(d.label, d.employer) && !isNeverFill(d.label) && isEmpty(d) && !knownAnswer(d)).slice(0, MAX_FORCED);
+}
+
+// The searches a type-to-search box was given and what each listed, for the
+// model: such a list has no options to send until something is typed.
+const MAX_SEARCH_STEPS = 4;
+
+function searchesTried(row) {
+  return ((row && row.searchTrace) || []).filter(s => s && s.typed).slice(0, MAX_SEARCH_STEPS).map(s => {
+    const found = (s.offered || s.firstOffered || []).filter(Boolean);
+    return `"${String(s.typed).slice(0, 80)}" → ${found.length ? found.join(' | ') : 'nothing'}`.slice(0, 600);
+  });
+}
+
+/**
+ * The second pass on a page: forceTargets(), sent back with `force` so the
+ * model answers them from the resume. Required ones it must answer — a skipped
+ * required question stopped the whole run; optional ones only when the resume
+ * or profile clearly says. Answers are written and marked to be checked.
+ * Returns { forced } or { error }.
+ */
+export async function forceAnswers(ctx, decisions, onProgress) {
+  const progress = typeof onProgress === 'function' ? onProgress : () => {};
+  const targets = forceTargets(decisions);
   if (!targets.length) return { forced: 0 };
 
   for (const d of targets) {
@@ -316,20 +399,31 @@ export async function forceAnswers(ctx, decisions, onProgress) {
       if (labels.length) {
         d.row.options = labels.map(l => ({ value: l, label: l }));
         d.options = d.row.options;
+        d.optionsAfterSearch = typedInto(d.row);
       }
     }
   }
-  const fields = targets.map(d => ({
-    i: decisions.indexOf(d),
-    label: d.block ? `${d.label} (${d.block})` : d.label,
-    kind: d.kind,
-    required: true,
-    sensitive: false,
-    recallOnly: false,
-    compose: false,
-    documentSlot: null,
-    options: (d.options || []).map(o => (typeof o === 'string' ? o : o.label)).filter(Boolean).slice(0, 300),
-  }));
+  const searchBoxes = new Set();
+  const fields = targets.map(d => {
+    // A list read after a search is that search's results: sent as such.
+    const options = d.optionsAfterSearch ? []
+      : (d.options || []).map(o => (typeof o === 'string' ? o : o.label)).filter(Boolean).slice(0, 300);
+    const searched = d.kind === 'combobox' && !options.length ? searchesTried(d.row) : [];
+    if (searched.length) searchBoxes.add(d);
+    return {
+      i: decisions.indexOf(d),
+      label: d.block ? `${d.label} (${d.block})` : d.label,
+      kind: d.kind,
+      required: !!d.row.required,
+      sensitive: false,
+      recallOnly: false,
+      compose: false,
+      documentSlot: null,
+      options,
+      // A list that shows nothing until typed into: what the searches found.
+      searched,
+    };
+  });
   const res = await send({
     type: 'AF_PLAN',
     payload: {
@@ -343,12 +437,17 @@ export async function forceAnswers(ctx, decisions, onProgress) {
       fields,
     },
   });
-  if (res.error) return { error: res.error };
+  if (res.error) {
+    console.info(`[TailorCV] resume pass: sent ${targets.length} (${targets.map(d => d.label).join(', ')}) — request failed: ${res.error}`);
+    return { error: res.error };
+  }
   const answers = (res.data && res.data.answers) || {};
   const answered = [];
+  const rawOf = new Map();
   for (const d of targets) {
     const a = answers[String(decisions.indexOf(d))];
     if (!a || !String(a.value || '').trim()) continue;
+    rawOf.set(d, String(a.value));
     // A typed field takes its own shape, as every other answer does: "2022" in
     // a MM/dd/yyyy date picker was "Invalid date" (Deloitte, Oct 2026). A
     // choice goes as given: the writer matches the model's text to the options
@@ -356,11 +455,28 @@ export async function forceAnswers(ctx, decisions, onProgress) {
     const typed = d.kind === 'text' || d.kind === 'textarea';
     const value = typed ? coerce(String(a.value), d.row) : String(a.value);
     if (value === null) continue;
+    // A search box's answer is a word to TYPE, not the answer itself: the row
+    // clicked must be the person's own. Asked for a search term, the model sent
+    // "University", and the first row holding that word, "Aarhus University",
+    // was clicked for a school Greenhouse does not list (Databricks, Dec 2026).
+    // `own` is the answer that failed (their stored school), if there was one.
+    if (searchBoxes.has(d)) {
+      const own = d.source !== 'ai_forced' && d.value
+        ? [String(d.value)].concat((d.candidates || []).map(String)) : [];
+      d.searchOnly = { own: own.filter(s => s.trim()) };
+    }
     d.value = value;
     d.action = FILL;
     d.source = 'ai_forced';
     d.confidence = Number(a.confidence) || 0.6;
     d.candidates = [];
+    // The model's answer, as given — not the profile's shapes of the answer
+    // that failed. A field answered from the profile kept its read-first target
+    // (years_of_experience, stored "2"), so the writer looked for "2" again in
+    // Yes / No and refused the model's "No" too. As answerField does.
+    // (`place` stays: it only acts when the answer names the profile's city,
+    // and then it is what keeps a nearest-spelling town out.)
+    if (d.readFirst) d.readFirst = { key: '', stored: value };
     d.reason = ctx && ctx.resumePass
       ? 'best answer from your resume — check it'
       : 'best answer from your resume, so auto-apply could continue — check it';
@@ -376,8 +492,44 @@ export async function forceAnswers(ctx, decisions, onProgress) {
     } finally {
       watchUserEdits(findForm(), null);
     }
+    // One that still would not go in is the person's, never a ✓.
+    handBackFailed(answered);
   }
-  return { forced: answered.length };
+  logResumePass(fields, targets, rawOf, answered);
+  return { forced: answered.filter(d => d.action === FILL).length };
+}
+
+/**
+ * One console line per resume pass: what was sent (with the list or searches
+ * the model saw), what it answered, and whether each answer went in. School was
+ * sent, the model answered nothing, and that was visible only in the service
+ * worker's network tab (Databricks, Dec 2026).
+ */
+function logResumePass(fields, targets, rawOf, answered) {
+  try {
+    const short = (s, n) => { const t = String(s == null ? '' : s); return t.length > n ? `${t.slice(0, n - 1)}…` : t; };
+    const sent = targets.map((d, k) => {
+      const f = fields[k] || {};
+      const seen = f.options && f.options.length ? `options: ${short(f.options.join(' | '), 80)}`
+        : f.searched && f.searched.length ? `search box: ${short(f.searched.join(' ; '), 80)}` : 'typed';
+      return `  ${f.required ? 'required' : 'optional'}  ${short(d.label, 60)}  [${seen}]`;
+    });
+    const got = answered.map((d) => {
+      const raw = rawOf.get(d);
+      const shaped = String(d.value) !== raw ? ` → written as "${short(d.value, 40)}"` : '';
+      return `  "${short(raw, 40)}"${shaped} → ${d.outcome || 'not written'}  ${short(d.label, 60)}`;
+    });
+    const none = targets.filter(d => !answered.includes(d)).map(d => {
+      const raw = rawOf.get(d);
+      return `  ${short(d.label, 60)}${raw ? `  (answered "${short(raw, 40)}", which does not fit this field)` : ''}`;
+    });
+    console.info([
+      `[TailorCV] resume pass: sent ${targets.length}, answered ${answered.length}`,
+      'sent:', ...sent,
+      ...(got.length ? ['answered:', ...got] : []),
+      ...(none.length ? ['no answer:', ...none] : []),
+    ].join('\n'));
+  } catch (e) { /* a log line must never break the run */ }
 }
 
 /**
@@ -432,6 +584,7 @@ export async function runAutofill(ctx, onProgress) {
   clock = startClock();
   clearTimelines();
   extensionReloaded = false;
+  stopRequested = false;
   ctx = Object.assign({}, ctx, {
     jobCountry: await jobCountry(globalThis.location.href),
     jobCompany: visaEmployer(globalThis.location.href, ctx && ctx.jobCompany),
@@ -460,6 +613,7 @@ export async function runAutofill(ctx, onProgress) {
   }
 
   attachedThisRun.clear();
+  resumeUsed = { kind: '', fallback: '' };
   const isSf = form.ats === 'successfactors' || detectAts(globalThis.location.href) === 'successfactors';
   // Before the form is read: there is no file input until a box is opened, and
   // a form that reads the resume does so as soon as it lands.
@@ -518,6 +672,7 @@ export async function runAutofill(ctx, onProgress) {
     clock.add('documents', clock.now() - docsStart);
   }
   decisions = sfDocuments.concat(decisions);
+  if (stopRequested) return stoppedRun(decisions);
   // Workday's Work Experience blocks belong to fillExperienceSection, which
   // fills block N from job N. Planned as ordinary questions, every block's Job
   // Title got the current job. Only taken over when there are jobs to put in.
@@ -536,6 +691,7 @@ export async function runAutofill(ctx, onProgress) {
   }
   const fieldRows = rows.filter(r => r.kind !== 'file' && !inRepeater(r));
   decisions = decisions.concat(await fillInTwoWaves(await planFor(fieldRows, ctx, progress), ctx, progress));
+  if (stopRequested) return stoppedRun(decisions);
   // SuccessFactors' Previous Employment / Formal Education rows: as it filled
   // them from the candidate profile. An empty required one is the person's.
   const sfRows = rows.filter(r => r.kind !== 'file' && inRepeatingRow(r)
@@ -552,6 +708,7 @@ export async function runAutofill(ctx, onProgress) {
       return d;
     }));
   }
+  if (stopRequested) return stoppedRun(decisions);
   if (expSection) {
     // Workday reads the resume uploaded on this step and fills Work Experience
     // itself — title, company, location, usually not dates. That lands a few
@@ -575,6 +732,7 @@ export async function runAutofill(ctx, onProgress) {
     }
   }
 
+  if (stopRequested) return stoppedRun(decisions);
   await redecideFailedSaved(decisions, ctx, progress);
 
   const repairStart = clock.now();
@@ -585,6 +743,7 @@ export async function runAutofill(ctx, onProgress) {
   const revealStart = clock.now();
   let revealed = 0;
   while (revealed < MAX_REVEAL_ROUNDS) {
+    if (stopRequested) return stoppedRun(decisions);
     const before = new Set(rows.map(r => r.key));
     clock.quiet(await waitForQuiet(form.root));
     const fresh = describeFields(findForm() || form);
@@ -600,6 +759,7 @@ export async function runAutofill(ctx, onProgress) {
     revealed++;
     progress('scanning', { detail: `${added.length} new field(s) appeared` });
     const extra = await fillInTwoWaves(await planFor(added, ctx, progress), ctx, progress);
+    if (stopRequested) return stoppedRun(decisions.concat(extra));
     // As for the fields seen first: these were written once and never checked
     // again, so a dropdown that refused stayed ✓ (Nike, Nov 2026).
     await redecideFailedSaved(extra, ctx, progress);
@@ -611,11 +771,13 @@ export async function runAutofill(ctx, onProgress) {
 
   // Education / Experience entries the form flags (Oracle's tiles): opened,
   // filled from the matching profile entry, saved, and checked.
+  if (stopRequested) return stoppedRun(decisions);
   if (hasTiles) {
     const tiled = await clock.time('tiles', () => fillProfileTiles(ctx, progress));
     decisions = decisions.concat(tiled);
   }
 
+  if (stopRequested) return stoppedRun(decisions);
   await clock.time('refill', () => refillCleared(decisions, progress, form.root));
   handBackFailed(decisions);
   await clock.time('reread_options', () => rereadEmptyLists(decisions));
@@ -625,7 +787,9 @@ export async function runAutofill(ctx, onProgress) {
   // AI call is never shown the resume. Answered from the resume by the pass
   // auto-apply makes, for review (DoorDash, Oct 2026). Not on auto-apply's own
   // fill: its loop makes this pass itself, once per step.
-  if (ctx && ctx.resumePass && pageBlockers(decisions).length) {
+  // Also any answer that would not go into the form: see forceTargets.
+  if (stopRequested) return stoppedRun(decisions);
+  if (ctx && ctx.resumePass && forceTargets(decisions).length) {
     progress('resume', {});
     const forced = await clock.time('resume_pass', () => forceAnswers(ctx, decisions, progress));
     if (forced && forced.error) console.warn('[TailorCV] resume pass failed —', forced.error);
@@ -650,6 +814,9 @@ export async function runAutofill(ctx, onProgress) {
     page: state.page,
     opaqueHosts: form.opaqueHosts || 0,
     ats: form.ats,
+    // Which resume went up on this page: 'tailored', 'base', or '' (none did).
+    resumeUsed: resumeUsed.kind,
+    resumeFallback: resumeUsed.fallback,
   };
 }
 
@@ -704,6 +871,8 @@ async function repairSweeps(decisions, ctx, progress) {
         // a rejection there means the PICKER is empty, not that the format is
         // wrong — switching to "+91…" only made it worse (Oracle).
         if (d.row.hasCountryWidget && String(alt).startsWith('+')) continue;
+        // A number-only box never takes a "+".
+        if (d.row.hints && d.row.hints.type === 'number' && String(alt).startsWith('+')) continue;
         if (alt && alt !== d.value) d.value = alt;
         continue;
       }
@@ -733,9 +902,7 @@ function handBackFailed(decisions) {
 }
 
 function isPhoneRow(row) {
-  const label = row.label || '';
-  if (/extension|\bext\b|device|type|code/i.test(label)) return false;
-  return (row.hints && row.hints.type === 'tel') || /\b(phone|mobile)\b/i.test(label);
+  return isPhoneNumberField(row);
 }
 
 /** One application across its steps: Oracle's URL ends in /apply/section/N. */
@@ -904,8 +1071,19 @@ async function rereadEmptyLists(decisions) {
     if (labels.length) {
       d.row.options = labels.map(l => ({ value: l, label: l }));
       d.options = d.row.options;
+      d.optionsAfterSearch = typedInto(d.row);
     }
   }
+}
+
+/**
+ * The writer typed into this box. Opened now, it lists what that search still
+ * holds, not the whole list: the leftover "Indian Institute of Technology
+ * Delhi" showed only Jacksonville / James Madison — given to the resume pass as
+ * the options to pick one of, a required School could get a stranger's.
+ */
+function typedInto(row) {
+  return !!(row && row.searchTrace && row.searchTrace.length);
 }
 
 /** Decide a batch of rows, reading dropdown options and calling the server once. */
@@ -993,6 +1171,7 @@ async function fillInTwoWaves(plan, ctx, progress) {
   // Only the part of the request still outstanding after wave 1: that is the
   // time the person actually spends waiting on the server.
   const answered = await clock.time('server_wait', () => plan.server);
+  if (stopRequested) return local;
   const wroteLocally = new Set(decisionsToWrite(local));
   const merged = answered.map((d, i) => (wroteLocally.has(local[i]) ? local[i] : d));
   merged.serverError = answered.serverError;
@@ -1021,7 +1200,7 @@ async function writeAll(decisions, ctx, progress, isRepair) {
     done++;
     const fieldStart = clock.now();
     if (d.action === DOCUMENT) {
-      const result = await attachDocument(d, ctx);
+      const result = await attachDocument(d, ctx, progress);
       clock.field({ label: d.label, kind: 'file', ms: clock.now() - fieldStart, outcome: result.ok ? 'ok' : 'failed' });
       d.outcome = result.ok ? 'ok' : 'failed';
       d.shown = result.shown || '';
@@ -1162,16 +1341,31 @@ function outcomeReason(d) {
 // "Autofill this page" starts a new run, where the filled-upload check applies.
 const attachedThisRun = new Set();
 
-async function attachDocument(decision, ctx) {
+// Which resume this run uploaded, for the panel: { kind: 'tailored' | 'base' | '',
+// fallback: why a tailored one wasn't used, when it was wanted }.
+let resumeUsed = { kind: '', fallback: '' };
+
+async function attachDocument(decision, ctx, progress) {
   const slot = decision.slot;
   if (slot && attachedThisRun.has(slot)) {
     console.info(`[TailorCV] ${slot} already attached this run — skipping "${decision.label}"`);
     return { ok: true, shown: 'already attached' };
   }
   console.info(`[TailorCV] attaching ${slot || 'a document'} to "${decision.label}"`);
-  const res = await send({ type: 'AF_GET_RESUME_FILE', doc: slot });
+  // ctx.resumeId: the resume tailored for this job, chosen by content.js (the
+  // panel's "Apply with tailored resume" switch). Still being tailored when
+  // ctx.resumePending: the worker waits for it, and falls back to the base
+  // resume if it fails, so an upload is never lost to a failed tailor.
+  const tailored = slot === 'resume' && ctx && ctx.resumeId ? String(ctx.resumeId) : '';
+  if (tailored && ctx.resumePending && typeof progress === 'function') progress('tailoring', {});
+  const res = await send(tailored
+    ? { type: 'AF_GET_RESUME_FILE', doc: slot, resumeId: tailored }
+    : { type: 'AF_GET_RESUME_FILE', doc: slot });
   if (res.error || !res.data || !res.data.base64) {
     return { ok: false, shown: '' };
+  }
+  if (slot === 'resume') {
+    resumeUsed = { kind: res.data.tailored ? 'tailored' : 'base', fallback: res.data.fallback || '' };
   }
   const { base64, filename, mime } = res.data;
   let file;

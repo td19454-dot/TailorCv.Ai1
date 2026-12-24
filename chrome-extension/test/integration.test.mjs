@@ -141,6 +141,16 @@ function handleMessage(msg, options) {
     case 'JOB_COUNTRY':
       return { data: options.postedCountry === undefined ? null : { country: options.postedCountry } };
     case 'AF_GET_RESUME_FILE':
+      // The resume tailored for this job, as background.js serves it — or the
+      // base one with the reason, when tailoring failed (options.tailorFallback).
+      if (msg.resumeId && !options.tailorFallback) {
+        return { data: { base64: 'JVBERi0xLjQK', filename: 'Ada_Lovelace_Resume.pdf',
+                         mime: 'application/pdf', tailored: true } };
+      }
+      if (msg.resumeId) {
+        return { data: { base64: 'JVBERi0xLjQK', filename: 'ada_lovelace.pdf',
+                         mime: 'application/pdf', fallback: options.tailorFallback } };
+      }
       return options.noResumeBytes
         ? { error: 'no_file' }
         // "%PDF-1.4" — enough to be a plausible file.
@@ -301,7 +311,7 @@ test('Greenhouse: identity fields are filled from the profile', async () => {
     eq(valueOf(env, '#first_name'), 'Ada');
     eq(valueOf(env, '#last_name'), 'Lovelace');
     eq(valueOf(env, '#email'), 'ada@example.com');
-    eq(valueOf(env, '#phone'), '+919876543210');
+    eq(valueOf(env, '#phone'), '+91 9876543210');
     eq(valueOf(env, '#q_linkedin'), 'https://linkedin.com/in/adalovelace');
   });
 });
@@ -956,6 +966,48 @@ test('Workday "Autofill with Resume": with no resume on file, the person is aske
     const result = await run_.runAutofill(Object.assign({}, CTX, { hasResume: false }), null);
     eq(result.decisions[0].action, p.ASK);
     notOk(sent.some(m => m.type === 'AF_GET_RESUME_FILE'), 'nothing to fetch');
+  });
+});
+
+// ── "Apply with tailored resume" (the switch in the panel) ─────
+
+test('with a tailored resume chosen, the upload asks for it and says it went up', async () => {
+  await withForm(fixtures.WORKDAY_RESUME_STEP, {}, async (env, sent) => {
+    env.dom.reconfigure({ url: LSEG_URL });
+    wireResumeStep(env.document);
+    const phases = [];
+    const result = await run_.runAutofill(
+      Object.assign({}, CTX, { hasResume: true, resumeId: '42', resumePending: true }),
+      (pr) => phases.push(pr.phase));
+    const asked = sent.find(m => m.type === 'AF_GET_RESUME_FILE');
+    eq(asked && asked.resumeId, '42', 'the tailored resume is asked for by its id');
+    eq(result.decisions[0].outcome, 'ok');
+    eq(result.decisions[0].shown, 'Ada_Lovelace_Resume.pdf');
+    eq(result.resumeUsed, 'tailored');
+    ok(phases.includes('tailoring'), `still being tailored, so the panel says so: ${phases.join(', ')}`);
+  });
+});
+
+test('without one, the upload asks for the base resume, as before', async () => {
+  await withForm(fixtures.WORKDAY_RESUME_STEP, {}, async (env, sent) => {
+    env.dom.reconfigure({ url: LSEG_URL });
+    wireResumeStep(env.document);
+    const result = await run_.runAutofill(Object.assign({}, CTX, { hasResume: true }), null);
+    const asked = sent.find(m => m.type === 'AF_GET_RESUME_FILE');
+    ok(asked, 'the resume is fetched');
+    notOk('resumeId' in asked, 'no tailored resume asked for');
+    eq(result.resumeUsed, 'base');
+  });
+});
+
+test('a tailor that failed: the base resume still goes up, and the reason comes back', async () => {
+  await withForm(fixtures.WORKDAY_RESUME_STEP, { tailorFallback: 'upgrade_required' }, async (env) => {
+    env.dom.reconfigure({ url: LSEG_URL });
+    wireResumeStep(env.document);
+    const result = await run_.runAutofill(Object.assign({}, CTX, { hasResume: true, resumeId: '42' }), null);
+    eq(result.decisions[0].outcome, 'ok', 'the upload is not lost');
+    eq(result.resumeUsed, 'base');
+    eq(result.resumeFallback, 'upgrade_required');
   });
 });
 
@@ -4144,6 +4196,127 @@ test('CBRE: a current salary comes to the sidebar with an answer box, and what i
   });
 });
 
+test('"Ready to submit" shows the animated tick, played once: a redraw of the done card shows it finished', async () => {
+  await withForm('<form><label for="fn">First Name</label><input id="fn"></form>', {}, async (env) => {
+    const body = env.document.createElement('div');
+    env.document.body.appendChild(body);
+    const run = { status: 'running', steps: [], job: { role: 'Applied AI Engineer', company: 'OpenAI' } };
+    ui.renderAgent(body, run, {});
+    notOk(body.querySelector('.tcv-done-tick'), 'no tick while running');
+    ui.renderAgent(body, Object.assign({}, run, { status: 'done' }), {});
+    const tick = body.querySelector('.tcv-af-auto-title-done .tcv-done-tick');
+    ok(tick, 'the tick is drawn');
+    notOk(tick.classList.contains('tcv-done-tick-still'), 'it plays the first time');
+    eq(body.querySelector('.tcv-af-auto-title-done').textContent.trim(), 'Ready to submit');
+    ui.renderAgent(body, Object.assign({}, run, { status: 'done', message: 'again' }), {});
+    ok(body.querySelector('.tcv-done-tick').classList.contains('tcv-done-tick-still'), 'a redraw does not replay it');
+  });
+});
+
+test('pageRecord: a page\'s answers as data — never a skipped field or a password', () => {
+  const rec = run_.pageRecord([
+    { label: 'Legal Name', action: p.FILL, value: 'Ada Lovelace', source: 'profile' },
+    { label: 'Notice period', action: p.SUGGEST, value: '30 days', shown: '30 Days', source: 'ai', reason: 'from your resume' },
+    { label: 'Password', action: p.ASK, value: '', kind: 'password' },
+    { label: 'Fax', action: p.SKIP, value: '' },
+    { label: 'Why us?', action: p.FILL, value: 'x'.repeat(400), source: 'ai_written' },
+    { label: 'Social Security Number', action: p.FILL, value: '123-45-6789', source: 'you' },
+  ], { key: 'k', title: 'Application Questions' });
+  eq(rec.key, 'k');
+  eq(rec.title, 'Application Questions');
+  deepEq(rec.rows.map(r => r.label), ['Legal Name', 'Notice period', 'Why us?']);
+  eq(rec.rows[1].value, '30 Days', 'what the form shows');
+  eq(rec.rows[1].source, 'ai');
+  eq(rec.rows[1].action, p.SUGGEST);
+  eq(rec.rows[2].value.length, 200, 'long answers are cut');
+});
+
+test('the agent\'s finished screen: this page in full, earlier pages folded and read-only, the steps folded', async () => {
+  await withForm('<form><label for="fn">First Name</label><input id="fn"></form>', {}, async (env) => {
+    const body = env.document.createElement('div');
+    env.document.body.appendChild(body);
+    const decisions = [{ label: 'Resume', action: p.DOCUMENT, value: 'resume.pdf' },
+                       { label: 'Phone Number', action: p.FILL, value: '+91 8240044652', source: 'profile' }];
+    const pages = [
+      { key: 'p1', title: 'My Information', rows: [{ label: 'Legal Name', value: 'Ada Lovelace', action: p.FILL, source: 'profile' }] },
+      { key: 'p2', title: 'Application Questions', rows: [
+        { label: 'Notice period', value: '30 days', action: p.SUGGEST, source: 'ai' },
+        { label: 'Degree', value: 'B.E.', action: p.FILL, source: 'saved_answer' }] },
+      { key: 'here', title: 'Review', rows: [{ label: 'Phone Number', value: '+91 8240044652', action: p.FILL, source: 'profile' }] },
+    ];
+    ui.renderResults(body, { decisions }, CTX, {
+      onFill() {},
+      auto: { state: 'done', message: 'Reached the review page.', blockers: [],
+              job: { role: 'Applied AI Engineer', company: 'OpenAI' }, pages, currentKey: 'here',
+              steps: [{ kind: 'start', label: 'Started' }, { kind: 'done', label: 'Reached the review page' }] },
+    });
+    const panel = body.querySelector('.tcv-af-panel');
+    ok(panel.firstElementChild.classList.contains('tcv-af-auto-done'), 'the done card comes first');
+    eq(body.querySelector('.tcv-agent-job').textContent.trim(), 'Applied AI Engineer · OpenAI');
+    ok(body.querySelector('#tcvAfBody .tcv-af-jump'), 'this page\'s rows are the live, editable ones');
+    const folds = Array.from(body.querySelectorAll('.tcv-af-page-fold'));
+    deepEq(folds.map(f => f.querySelector('summary').textContent.replace(/\s+/g, ' ').trim()),
+      ['Page 2 — Application Questions · 1 filled 1 to review', 'Page 1 — My Information · 1 filled'],
+      'newest first, and never the page on screen twice');
+    ok(folds.every(f => !f.open), 'folded');
+    ok(!folds.some(f => f.querySelector('.tcv-af-jump, .tcv-af-change, .tcv-af-forget, input, select')), 'read-only');
+    ok(/from AI/.test(folds[0].textContent), 'where each answer came from');
+    ok(/go Back to this page/.test(folds[0].textContent));
+    const steps = body.querySelector('.tcv-agent-steps-fold');
+    ok(steps && /How the agent got here \(2 steps\)/.test(steps.querySelector('summary').textContent));
+    eq(steps.querySelectorAll('.tcv-agent-steps li').length, 2);
+
+    // No page of its own on screen: the agent card lists every page above its steps.
+    ui.renderAgent(body, { status: 'done', steps: [{ kind: 'done', label: 'Reached the review page' }], pages, job: {} }, {});
+    eq(body.querySelectorAll('.tcv-af-page-fold').length, 3);
+    ok(body.querySelector('.tcv-agent-steps'), 'the step log still shows');
+    // While it runs, no pages.
+    ui.renderAgent(body, { status: 'running', steps: [], pages, job: {} }, {});
+    eq(body.querySelectorAll('.tcv-af-page-fold').length, 0);
+  });
+});
+
+test('Phone "including country code" gets +91 and the number; a number-only WhatsApp box gets the number alone', async () => {
+  const html = `<form>
+      <label for="fn">First Name</label><input id="fn" name="first_name">
+      <label for="ph">Phone*</label><div>Please list your phone number including country code</div>
+      <input id="ph" name="phone" type="tel" required>
+      <label for="wa">What's APP Number*</label><div>Please list your what's app number</div>
+      <input id="wa" name="whatsapp" type="number" required>
+    </form>`;
+  const ctx = Object.assign({}, CTX, { answerBank: Object.assign({}, CTX.answerBank, { phone: '+91 8240044652' }) });
+  await withForm(html, {}, async (env, sent) => {
+    const result = await run_.runAutofill(ctx, null);
+    eq(valueOf(env, '#ph'), '+91 8240044652');
+    eq(valueOf(env, '#wa'), '8240044652');
+    eq(byLabel(result.decisions, "What's APP").source, 'profile');
+    eq(byLabel(result.decisions, "What's APP").outcome, 'ok');
+    const plan = sent.find(m => m.type === 'AF_PLAN');
+    notOk(plan && plan.payload.fields.some(f => /phone|app number/i.test(f.label)), 'neither goes to the model');
+  });
+});
+
+test('a current salary saved on the profile fills the form, and is never sent to the model', async () => {
+  const html = `<form>
+      <label for="fn">First Name</label><input id="fn" name="first_name">
+      <label for="cur">What is your current annual base salary? (INR) *</label><input id="cur" name="cur" required>
+      <label for="ctc">Current CTC ( in INR )*</label><input id="ctc" name="ctc" type="number" min="0" required>
+      <label for="exp">Expected salary *</label><input id="exp" name="exp" required>
+    </form>`;
+  const ctx = Object.assign({}, CTX, {
+    answerBank: Object.assign({}, CTX.answerBank, { current_salary: '1200000', expected_salary: '1800000' }),
+  });
+  await withForm(html, {}, async (env, sent) => {
+    const result = await run_.runAutofill(ctx, null);
+    eq(valueOf(env, '#cur'), '1200000');
+    eq(valueOf(env, '#ctc'), '1200000');
+    eq(valueOf(env, '#exp'), '1800000');
+    eq(byLabel(result.decisions, 'Current CTC').source, 'profile');
+    const plan = sent.find(m => m.type === 'AF_PLAN');
+    notOk(plan && plan.payload.fields.some(f => /salary|ctc/i.test(f.label)), 'never sent to the model');
+  });
+});
+
 test('Workday checkbox list: the answer\'s row, drawn a moment late, is clicked by its words', async () => {
   await withForm(WD_GENDER_PAGE, {}, async (env) => {
     const log = wireCheckboxList(env.document, 'genderIdentities', WD_GENDER_LIST);
@@ -5828,6 +6001,261 @@ test('IDfy questions: 2 years of experience picks the "1-3 Years" band', async (
     eq(env.document.getElementById('mui-41490-frame').getAttribute('aria-expanded'), 'false', 'picked, list closed');
     eq(byLabel(result.decisions, '1. Total Experience').outcome, 'ok');
   });
+});
+
+// Databricks' Greenhouse (Dec 2026): "Do you have more than 3+ years of
+// experience?" over Yes / No took the profile's "2", which no option fits. The
+// field stayed empty and, answered as far as the code knew, never reached a
+// model. Now the resume pass gets it, with the list the writer saw.
+const threshold = (label, id, required) => {
+  const html = muiQuestion(1, label, id);
+  return required ? html : html.replace('<sup>*</sup>', '');
+};
+
+/** muiAutocomplete, closing on Escape and blur as the real one does: a list
+ *  left open by a refused pick must not stand in for the next field's. */
+function closingMui(doc, id, options) {
+  muiAutocomplete(doc, id, options);
+  const input = doc.getElementById(id);
+  const close = () => {
+    const ul = doc.getElementById(`${id}-list`);
+    if (ul) ul.remove();
+    doc.getElementById(`${id}-frame`).setAttribute('aria-expanded', 'false');
+  };
+  input.addEventListener('keydown', (e) => { if (e.key === 'Escape') close(); });
+  input.addEventListener('blur', close);
+}
+
+// A question naming no number of years: the profile's 2 settles no Yes / No
+// (a numbered one is answered from the profile — yearsYesNo).
+test('a profile answer that fits no option goes to the resume pass, with the real options', async () => {
+  const form = `<form id="apply"><h2>Questions</h2>
+    <label for="fn">First Name</label><input id="fn" name="first_name">
+    ${threshold('Do you have the required years of experience?', 'yoe3', true)}
+    ${threshold('Do you have senior-level years of experience?', 'yoe5', false)}
+    <button type="button">Submit</button></form>`;
+  const asked = [];
+  const forceAnswer = (f) => { asked.push(f); return /required years/.test(f.label) ? 'No' : null; };
+  await withForm(form, { forceAnswer }, async (env) => {
+    closingMui(env.document, 'yoe3', ['Yes', 'No']);
+    closingMui(env.document, 'yoe5', ['Yes', 'No']);
+    const result = await run_.runAutofill(Object.assign({}, CTX, { resumePass: true }), null);
+
+    const req = asked.find(f => /required years/.test(f.label));
+    ok(req, `sent: ${asked.map(f => f.label).join(' | ')}`);
+    deepEq(req.options, ['Yes', 'No'], 'the list the writer saw');
+    eq(req.required, true);
+    const d3 = byLabel(result.decisions, 'required years');
+    eq(env.document.getElementById('yoe3').value, 'No', `${d3.action} ${d3.outcome} ${d3.reason}`);
+    eq(d3.source, 'ai_forced');
+    eq(d3.outcome, 'ok');
+
+    // Optional: sent as optional, and left blank when the model gives nothing.
+    const opt = asked.find(f => /senior-level/.test(f.label));
+    ok(opt, 'the optional failure is sent too');
+    eq(opt.required, false);
+    eq(env.document.getElementById('yoe5').value, '');
+    eq(byLabel(result.decisions, 'senior-level').action, p.ASK, 'needs you, not ✓');
+  });
+});
+
+test('a forced answer that will not go in either is the person\'s, not a ✓', async () => {
+  const form = `<form id="apply"><label for="fn">First Name</label><input id="fn" name="first_name"><label for="em">Email</label><input id="em" name="email" type="email">${threshold('Do you have the required years of experience?', 'yoe3', true)}
+    <button type="button">Submit</button></form>`;
+  await withForm(form, { forceAnswer: () => 'Maybe' }, async (env) => {
+    closingMui(env.document, 'yoe3', ['Yes', 'No']);
+    const result = await run_.runAutofill(Object.assign({}, CTX, { resumePass: true }), null);
+    const d = byLabel(result.decisions, 'required years');
+    eq(env.document.getElementById('yoe3').value, '');
+    eq(d.action, p.ASK, `${d.action} ${d.outcome}`);
+  });
+});
+
+// The profile's years against a numbered Yes / No question: compared with the
+// number. Ashby's buttons pressed Yes for a stored "1" on "minimum of 3 years"
+// (Protegrity, Dec 2026); Greenhouse's "3+ years" dropdown refused the stored
+// "2" outright and needed the resume pass (Databricks, Dec 2026).
+test('years of experience answer a numbered Yes / No from the profile: Ashby buttons, Greenhouse list', async () => {
+  const yesNoBox = (id, q) => `<div class="ashby-application-form-field-entry" data-field-path="${id}">
+      <label class="_required_f7cvd_91 ashby-application-form-question-title" for="${id}">${q}</label>
+      <div class="_yesno_1e3gg_148 ashby-application-form-input-yesno">
+        <button class="ashby-application-form-input-yesno-option" aria-pressed="false" data-option="yes">Yes</button>
+        <button class="ashby-application-form-input-yesno-option" aria-pressed="false" data-option="no">No</button>
+        <input type="checkbox" tabindex="-1" name="${id}">
+      </div></div>`;
+  const ashby = `<div class="ashby-application-form-container">
+      <div class="ashby-application-form-field-entry"><label for="_systemfield_name">Full Name</label><input id="_systemfield_name" required></div>
+      <div class="ashby-application-form-field-entry"><label for="_systemfield_email">Email</label><input id="_systemfield_email" type="email" required></div>
+      ${yesNoBox('q-min3', 'Do you have a minimum of 3 years experience?')}
+      ${yesNoBox('q-min1', 'Do you have 1+ years of experience?')}
+    </div>`;
+  await withForm(ashby, {}, async (env) => {
+    fixtures.wireAshbyYesNo(env.document);
+    const ctx = Object.assign({}, CTX, { answerBank: Object.assign({}, BANK, { years_of_experience: '1' }) });
+    await run_.runAutofill(ctx, null);
+    eq(pressed(env, 'q-min3'), 'No', '1 year is not a minimum of 3');
+    eq(pressed(env, 'q-min1'), 'Yes', '1 year is 1+');
+  });
+
+  const greenhouse = `<form id="apply"><label for="fn">First Name</label><input id="fn" name="first_name">
+    <label for="em">Email</label><input id="em" name="email" type="email">
+    ${threshold('Do you have more than 3+ years of experience?', 'yoe3', true)}
+    <button type="button">Submit</button></form>`;
+  const asked = [];
+  await withForm(greenhouse, { forceAnswer: (f) => { asked.push(f.label); return null; } }, async (env) => {
+    closingMui(env.document, 'yoe3', ['Yes', 'No']);
+    const result = await run_.runAutofill(Object.assign({}, CTX, { resumePass: true }), null);
+    const d = byLabel(result.decisions, '3+ years');
+    eq(env.document.getElementById('yoe3').value, 'No', `${d.action} ${d.outcome} ${d.reason}`);
+    eq(d.source, 'profile');
+    ok(!asked.some(l => /3\+ years/.test(l)), 'no resume pass needed');
+  });
+});
+
+// Ashby's checkbox question, as served (Protegrity, Dec 2026): every box is
+// named after its own option, so grouping by name made six questions called
+// "Yellow", "Orange"…, none required, none answerable.
+test('Ashby checkbox question: the boxes are one required question, answered by the model', async () => {
+  const qid = '5276e2c8-420a-4e35-b17e-1c499ff22a3d';
+  const box = (i, text) => `<div class="_option_8c4kb_34 ashby-application-form-input-checkbox-group-option"><span class="ashby-application-form-input-checkbox-group-option-checkbox _container_1danv_28" data-disabled="false"><input type="checkbox" id="cf6a_${qid}-labeled-checkbox-${i}" name="${text}"></span><label for="cf6a_${qid}-labeled-checkbox-${i}" class="_label_8c4kb_42  ashby-application-form-input-checkbox-group-option-label">${text}</label></div>`;
+  const form = `<div class="ashby-application-form-container">
+      <div class="ashby-application-form-field-entry"><label for="_systemfield_name">Full Name</label><input id="_systemfield_name" required></div>
+      <div class="ashby-application-form-field-entry"><label for="_systemfield_email">Email</label><input id="_systemfield_email" type="email" required></div>
+      <fieldset class="_container_8c4kb_28 _fieldEntry_1jxsh_28 ashby-application-form-input-checkbox-group"><label class="_heading_f7cvd_52 _required_f7cvd_91 _label_1jxsh_42 ashby-application-form-question-title" for="${qid}">What color is the sky</label>${
+        ['Yellow ', 'Orange', 'Blue', 'White', 'Green', 'Other'].map((t, i) => box(i, t)).join('')}</fieldset>
+    </div>`;
+  const sent = [];
+  const answerFor = (f) => { sent.push(f); return /color is the sky/i.test(f.label) ? 'Blue' : undefined; };
+  await withForm(form, { answerFor }, async (env) => {
+    const result = await run_.runAutofill(CTX, null);
+    const sky = result.decisions.filter(d => d.row && d.row.kind === 'checkbox');
+    eq(sky.length, 1, `one question, not one per colour: ${sky.map(d => d.label).join(' | ')}`);
+    eq(sky[0].label, 'What color is the sky');
+    ok(sky[0].row.required, 'required, from the question\'s class');
+    const f = sent.find(x => /color is the sky/i.test(x.label));
+    ok(f, `sent to the model as the question: ${sent.map(x => x.label).join(' | ')}`);
+    deepEq((f.options || []).map(o => String(o).trim()), ['Yellow', 'Orange', 'Blue', 'White', 'Green', 'Other']);
+    const checked = Array.from(env.document.querySelectorAll('fieldset input[type=checkbox]'))
+      .filter(x => x.checked).map(x => x.getAttribute('name').trim());
+    deepEq(checked, ['Blue']);
+  });
+});
+
+/** A type-to-search list: nothing until typed, then the rows naming what was typed. */
+function searchOnlyBox(doc, id, rows, listsAll) {
+  const input = doc.getElementById(id);
+  const frame = doc.getElementById(`${id}-frame`);
+  const close = () => { const ul = doc.getElementById(`${id}-list`); if (ul) ul.remove(); frame.setAttribute('aria-expanded', 'false'); };
+  const open = () => {
+    close();
+    const typed = String(input.value || '').toLowerCase().trim();
+    frame.setAttribute('aria-expanded', 'true');
+    if (!typed) return;
+    const ul = doc.createElement('ul');
+    ul.id = `${id}-list`;
+    ul.setAttribute('role', 'listbox');
+    // `listsAll` may instead be the search itself: typed text → the rows it lists.
+    const found = typeof listsAll === 'function' ? listsAll(typed)
+      : rows.filter(r => listsAll || typed.split(/\s+/).some(w => w.length > 2 && r.toLowerCase().includes(w)));
+    for (const text of found) {
+      const li = doc.createElement('li');
+      li.setAttribute('role', 'option');
+      li.textContent = text;
+      li.addEventListener('click', () => { input.value = text; close(); });
+      ul.appendChild(li);
+    }
+    doc.body.appendChild(ul);
+  };
+  input.addEventListener('mousedown', open);
+  input.addEventListener('input', open);
+}
+
+test('a search-only list the school is not in goes to the resume pass with the searches tried', async () => {
+  const form = `<form id="apply"><label for="fn">First Name</label><input id="fn" name="first_name"><label for="em">Email</label><input id="em" name="email" type="email">${muiQuestion(1, 'School', 'school').replace('<span class="MuiTypography-root-1170">1. </span>', '')}<button type="button">Submit</button></form>`;
+  const asked = [];
+  await withForm(form, { forceAnswer: (f) => { asked.push(f); return 'Other'; } }, async (env) => {
+    // Whatever is typed, the same poor results: none is the candidate's school.
+    searchOnlyBox(env.document, 'school', ['Jacksonville University', 'James Madison University', 'Other'], true);
+    const result = await run_.runAutofill(Object.assign({}, CTX, { resumePass: true }), null);
+    const f = asked.find(x => /School/.test(x.label));
+    ok(f, 'sent to the resume pass');
+    deepEq(f.options, [], 'no list to choose from');
+    ok(f.searched.length > 0 && f.searched.some(s => /Jacksonville University \| James Madison University/.test(s)),
+       `the searches and what they listed: ${JSON.stringify(f.searched)}`);
+    eq(env.document.getElementById('school').value, 'Other');
+    eq(byLabel(result.decisions, 'School').outcome, 'ok');
+  });
+});
+
+// The resume pass's answer to a search box is a word to type, not the answer.
+// Asked for a search term, the model sent "University", and the first row
+// holding that word, "Aarhus University", was clicked for a school Greenhouse
+// does not list (Databricks, Dec 2026).
+const SCHOOL_FORM = `<form id="apply"><label for="fn">First Name</label><input id="fn" name="first_name"><label for="em">Email</label><input id="em" name="email" type="email">${muiQuestion(1, 'School', 'school').replace('<span class="MuiTypography-root-1170">1. </span>', '')}<button type="button">Submit</button></form>`;
+
+async function schoolSearch(search, answer) {
+  const asked = [];
+  let out = null;
+  await withForm(SCHOOL_FORM, { forceAnswer: (f) => { asked.push(f); return answer; } }, async (env) => {
+    searchOnlyBox(env.document, 'school', [], search);
+    const result = await run_.runAutofill(Object.assign({}, CTX, { resumePass: true }), null);
+    const f = asked.find(x => /School/.test(x.label));
+    ok(f && f.searched.length > 0, 'sent to the resume pass as a search box');
+    out = { value: env.document.getElementById('school').value, d: byLabel(result.decisions, 'School') };
+  });
+  return out;
+}
+
+test('a generic search word from the resume pass clicks no stranger\'s school', async () => {
+  // The profile's "Indian Institute of Technology Delhi" lists nothing; "University" lists every university.
+  const { value, d } = await schoolSearch(
+    typed => (typed === 'university' ? ['Aarhus University', 'Aalto University', 'Abilene Christian University'] : []),
+    'University');
+  eq(value, '', 'nothing clicked');
+  eq(d.action, p.ASK, `${d.action} ${d.outcome}`);
+  const shown = (d.options || []).map(o => (typeof o === 'string' ? o : o.label));
+  ok(shown.includes('Aarhus University'), `the rows seen, offered to the person: ${shown.join(' | ')}`);
+});
+
+test('a search word that lists the person\'s own school picks that row', async () => {
+  // "IIT" lists two IITs: only Delhi holds every word of the stored school.
+  const { value, d } = await schoolSearch(
+    typed => (typed === 'iit' ? ['Indian Institute of Technology Bombay (IIT Bombay)',
+      'Indian Institute of Technology Delhi (IIT Delhi)'] : []),
+    'IIT');
+  eq(value, 'Indian Institute of Technology Delhi (IIT Delhi)');
+  eq(d.outcome, 'ok');
+});
+
+// Greenhouse's Education years are number inputs. "date" in "End date year"
+// made the model's 2027 into "01/01/2027", which the box refused, and "Start
+// date year" was taken for when the person can start work (Databricks, Dec 2026).
+test('Education\'s year boxes take the year alone, and never the availability date', async () => {
+  const form = `<form id="apply"><label for="fn">First Name</label><input id="fn" name="first_name">
+    <label for="em">Email</label><input id="em" name="email" type="email">
+    <h3>Education</h3>
+    <label for="sy">Start date year*</label><input id="sy" type="number" required>
+    <label for="ey">End date year*</label><input id="ey" type="number" required>
+    <button type="button">Submit</button></form>`;
+  const asked = [];
+  const answers = { 'Start date year': '2023', 'End date year': '2027' };
+  await withForm(form, { answerFor: (f) => { asked.push(f.label); return answers[f.label.replace(/\*$/, '')]; } }, async (env) => {
+    const ctx = Object.assign({}, CTX, { answerBank: Object.assign({}, BANK, { available_start_date: 'Immediately' }) });
+    const result = await run_.runAutofill(ctx, null);
+    ok(asked.some(l => /Start date year/.test(l)), `asked the model: ${asked.join(' | ')}`);
+    eq(env.document.getElementById('sy').value, '2023');
+    eq(env.document.getElementById('ey').value, '2027');
+    eq(byLabel(result.decisions, 'Start date year').outcome, 'ok');
+    eq(byLabel(result.decisions, 'End date year').outcome, 'ok');
+  });
+});
+
+test('a search word that is exactly a listed row picks it', async () => {
+  const { value, d } = await schoolSearch(
+    typed => (typed === 'iit delhi' ? ['IIIT Delhi', 'IIT Delhi'] : []),
+    'IIT Delhi');
+  eq(value, 'IIT Delhi');
+  eq(d.outcome, 'ok');
 });
 
 // The real page: those questions in a Material UI Dialog over the job page,

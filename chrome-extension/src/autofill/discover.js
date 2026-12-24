@@ -1488,7 +1488,7 @@ function zoneLabel(zone, p) {
 function groupIdentity(el, d, kind) {
   if (kind !== 'radio' && kind !== 'checkbox') return null;
   const name = el.getAttribute && el.getAttribute('name');
-  if (name) return `name:${kind}:${name}`;
+  if (name && !(kind === 'checkbox' && nameIsOwnLabel(el))) return `name:${kind}:${name}`;
   const group = el.closest && el.closest('[role="radiogroup"], fieldset');
   if (group) {
     if (!group.__tcvGroupId) {
@@ -1501,6 +1501,22 @@ function groupIdentity(el, d, kind) {
   }
   void d;
   return null;
+}
+
+/**
+ * A checkbox whose `name` is only its own option text: no group name at all.
+ * Ashby names each box of a checkbox question after its option (name="Yellow ",
+ * name="Orange"… in one fieldset under "What color is the sky"), so grouping by
+ * name made six questions labelled with colours, none required, and the model
+ * could answer none of them (Protegrity, Dec 2026). Such boxes group by their
+ * fieldset, as unnamed ones do.
+ */
+function nameIsOwnLabel(el) {
+  const name = clean(el.getAttribute && el.getAttribute('name')).toLowerCase();
+  if (!name) return false;
+  const labels = el.labels && el.labels.length ? Array.from(el.labels)
+    : (el.closest && el.closest('label') ? [el.closest('label')] : []);
+  return labels.some(l => clean(l.textContent).toLowerCase() === name);
 }
 
 // Text between two checkboxes beyond this, outside any label, is a paragraph of
@@ -1540,7 +1556,7 @@ function markCheckboxRuns(fields) {
   const byGroup = new Map();
   for (const el of fields) {
     if (!el || el.tagName !== 'INPUT' || String(el.type).toLowerCase() !== 'checkbox') continue;
-    if (el.getAttribute('name')) continue;
+    if (el.getAttribute('name') && !nameIsOwnLabel(el)) continue;
     const group = el.closest('[role="radiogroup"], fieldset');
     if (!group) continue;
     if (!byGroup.has(group)) byGroup.set(group, []);

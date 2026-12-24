@@ -1,4 +1,4 @@
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, EmailStr, Field
 
@@ -159,6 +159,10 @@ class AutofillField(BaseModel):
     # Bounded generously: a country picker legitimately has ~250 entries, and the
     # server truncates to what it will actually put in the prompt.
     options: list[str] = Field(default_factory=list, max_length=300)
+    # A type-to-search list (School, City) on the forced pass: it shows no
+    # options until typed into, so what each search the extension tried listed,
+    # one line per search: '"Jadavpur" → Jacksonville University | …'.
+    searched: list[Annotated[str, Field(max_length=600)]] = Field(default_factory=list, max_length=4)
 
 
 class AutofillPlanRequest(BaseModel):

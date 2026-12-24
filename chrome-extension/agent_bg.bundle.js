@@ -10,6 +10,7 @@
     easyApply: "This job uses LinkedIn Easy Apply. The agent only handles applications on the company\u2019s own site \u2014 fill this one on LinkedIn.",
     typePassword: "Type a password for your new account (in both boxes if asked), then press Continue \u2014 the agent creates the account.",
     signIn: "Sign in on this page, then press Continue.",
+    signInOrCreate: "Sign in here if you already have an account. No account yet? Press Continue and I\u2019ll create one.",
     code: "Enter the verification code you were sent, then press Continue.",
     steps: `Stopped after ${MAX_STEPS} steps \u2014 check where the application is, then press Continue.`,
     time: "This application has been running for 20 minutes \u2014 check where it is, then press Continue.",
@@ -61,8 +62,10 @@
       gateClearedFp: "",
       fillPurpose: "",
       // what the fill under way is: application | profile | account
-      pending: null
+      pending: null,
       // { kind: 'click', fp, label, at, expectTab } | { kind: 'fill', key, at }
+      pages: []
+      // each filled page's answers, for the finished screen (keepPage)
     };
   }
   function urlNoHash(url) {
@@ -146,6 +149,14 @@
     if (!form || !form.passwordEmpty) return null;
     return pause(purpose === "account" ? MSG.typePassword : MSG.signIn);
   }
+  var CREATE_ACCOUNT_RE = /\b(create\s+(an\s+|your\s+|a\s+new\s+|new\s+)?(account|profile)|register|sign\s*-?\s*up|new\s+(user|candidate)|join\s+now)\b/i;
+  function signInFirst(run, el, snap, resp) {
+    if (!CREATE_ACCOUNT_RE.test(`${el.text || ""} ${el.aria || ""}`)) return null;
+    const purposes = Object.values(resp && resp.forms || {});
+    if (!purposes.includes("sign_in")) return null;
+    if (run && run.gateClearedFp && run.gateClearedFp === fingerprint(snap)) return null;
+    return pause(MSG.signInOrCreate);
+  }
   function fromModel(run, snap, resp) {
     const r = resp || {};
     const reason = String(r.reason || "").slice(0, 200);
@@ -158,6 +169,8 @@
       if (el.forbidden && !finish || el.disabled) return pause(MSG.unsure);
       const waitForPassword = passwordPause(el, snap, r);
       if (waitForPassword) return waitForPassword;
+      const askFirst = signInFirst(run, el, snap, r);
+      if (askFirst) return askFirst;
       if (run.clicked[clickKey(fingerprint(snap), el)]) return pause(MSG.repeat);
       const move = { type: "click", id: el.id, label: el.text || el.aria, reason };
       if (finish) move.finishForm = el.form;
@@ -187,6 +200,21 @@
     run.noProgress += 1;
     return run.noProgress >= MAX_NO_PROGRESS ? "stuck" : "same";
   }
+  var MAX_PAGES_KEPT = 20;
+  var MAX_ROWS_KEPT = 150;
+  function keepPage(run, page, purpose, now) {
+    if (!run || !page || purpose === "account") return false;
+    const key2 = String(page.key || "");
+    const rows = Array.isArray(page.rows) ? page.rows.slice(0, MAX_ROWS_KEPT) : [];
+    if (!key2 || !rows.length) return false;
+    if (!Array.isArray(run.pages)) run.pages = [];
+    const record2 = { key: key2, title: String(page.title || "").slice(0, 80), purpose: purpose || "application", rows, at: now || 0 };
+    const at = run.pages.findIndex((p) => p.key === key2);
+    if (at >= 0) run.pages[at] = record2;
+    else run.pages.push(record2);
+    if (run.pages.length > MAX_PAGES_KEPT) run.pages.splice(0, run.pages.length - MAX_PAGES_KEPT);
+    return true;
+  }
   function publicView(run) {
     if (!run) return null;
     return {
@@ -200,7 +228,9 @@
         url: run.job && run.job.url || ""
       },
       steps: run.steps.slice(-12),
-      stepCount: run.stepCount
+      stepCount: run.stepCount,
+      // Every page's answers, only once it is done: renders mid-run stay small.
+      pages: run.status === "done" ? run.pages || [] : []
     };
   }
   function historyFor(run) {
@@ -225,6 +255,22 @@
   var RELOOKS = 2;
   var key = (tabId) => `tcv_agent:${tabId}`;
   var sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  var marks = /* @__PURE__ */ new Map();
+  function mark(tabId, why) {
+    if (tabId == null) return;
+    marks.set(tabId, Date.now());
+    console.info(`[TailorCV agent] \u2500\u2500 ${why} (tab ${tabId}) \u2014 timing from here`);
+  }
+  function tlog(tabId, msg) {
+    const t0 = marks.get(tabId);
+    console.info(`[TailorCV agent] ${t0 ? `+${((Date.now() - t0) / 1e3).toFixed(1)}s ` : ""}${msg}`);
+  }
+  function snapLine(snap) {
+    if (!snap) return "no snapshot";
+    const f = snap.form || {};
+    const form = f.present ? `form: ${f.ats || "?"}${f.framed ? " in a frame" : ""}, ${f.fieldCount || 0} fields, ${f.certain ? "recognised" : "not recognised"}` : "no form yet";
+    return `${form}; ${(snap.elements || []).length} controls${snap.busy ? `; busy (${snap.busy})` : ""}`;
+  }
   async function load(tabId) {
     if (tabId == null) return null;
     const stored = await chrome.storage.session.get(key(tabId));
@@ -304,6 +350,7 @@
   async function adopt(run, fromTab, toTabId, url) {
     if (fromTab === toTabId) return;
     const host = hostOf(url) || "the new tab";
+    mark(toTabId, `opened ${host}`);
     await render(run, { status: "moved", message: `Continuing in the ${host} tab.` });
     run.tabId = toTabId;
     run.pending = null;
@@ -334,13 +381,20 @@
     const deadline = Date.now() + TIMING.LOAD_WAIT_MS;
     for (; ; ) {
       const fp = fingerprint(snap);
-      if (readable(snap) && fp === prevFp && !snap.busy) return snap;
-      if (Date.now() >= deadline) return readable(snap) ? snap : null;
+      if (readable(snap) && fp === prevFp && !snap.busy) {
+        tlog(tabId, "page settled (two reads agree)");
+        return snap;
+      }
+      if (Date.now() >= deadline) {
+        tlog(tabId, `stopped waiting for the page to settle (${TIMING.LOAD_WAIT_MS / 1e3}s)`);
+        return readable(snap) ? snap : null;
+      }
       prevFp = fp;
       await sleep(TIMING.READ_MS);
       const fresh = await load(tabId);
       if (!fresh || fresh.status !== "running") return "gone";
       snap = await snapshotOf(tabId) || snap;
+      tlog(tabId, `read \u2014 ${snapLine(snap)}${fingerprint(snap) === fp ? "" : " (changed since the last read)"}`);
     }
   }
   async function resumeIfDrawn(run) {
@@ -368,11 +422,13 @@
       if (!run) return;
       if (run.status === "paused" && run.pauseKind === "loading" && !await resumeIfDrawn(run)) return;
       if (run.status !== "running") return;
+      tlog(tabId, "step starts");
       if (!await pageReady(tabId)) {
         await pauseRun(run, "This page didn\u2019t load TailorCV. Reload it, then press Continue.");
         return;
       }
       let snap = await snapshotOf(tabId);
+      tlog(tabId, `first read \u2014 ${snapLine(snap)}`);
       if (!snap) {
         await pauseRun(run, MSG.unsure);
         return;
@@ -387,6 +443,7 @@
           if (!fresh || fresh.status !== "running") return;
           snap = await snapshotOf(tabId) || snap;
         }
+        tlog(tabId, `click wait over \u2014 the page ${fingerprint(snap) === run.pending.fp ? "looks unchanged" : "changed"}`);
       }
       const drawn = await settled(tabId, snap);
       if (drawn === "gone") return;
@@ -415,10 +472,14 @@
         run.clearGate = false;
       }
       let move = decide(run, snap, Date.now());
+      if (move.type !== "ask_model") tlog(tabId, `decided in code, no AI call: ${move.type}`);
       for (let look = 0; move.type === "ask_model"; look++) {
         await render(run, { message: "Reading the page\u2026" });
+        tlog(tabId, "asking the AI\u2026");
+        const askedAt = Date.now();
         const res = await askModel(run, snap);
         move = res.error ? { type: "pause", message: res.error } : fromModel(run, snap, res.data);
+        tlog(tabId, `AI answered in ${((Date.now() - askedAt) / 1e3).toFixed(1)}s: ${move.type}`);
         if (res.error || move.type !== "pause" || look >= RELOOKS) break;
         const now = await load(tabId);
         if (!now || now.status !== "running") return;
@@ -516,6 +577,7 @@
       run.pending = { kind: "click", fp, label: res.label || move.label, at: now, expectTab: false };
       await save(run);
       await render(run);
+      mark(run.tabId, `clicked \u201C${res.label || move.label}\u201D`);
       schedule(run.tabId, CLICK_SETTLE_MS);
     }
   }
@@ -623,6 +685,7 @@
         run2.pending = { kind: "click", fp: String(msg.fp || ""), label: clicked.label || "Apply", at: now, expectTab: true };
         await save(run2);
         await render(run2);
+        mark(tabId, `clicked \u201C${clicked.label || "Apply"}\u201D on the posting`);
         schedule(tabId, CLICK_SETTLE_MS);
       } else {
         await save(run2);
@@ -676,6 +739,10 @@
     }
     if (msg.type === "AGENT_EVENT") {
       if (run.status !== "filling" && run.status !== "paused") return { data: publicView(run) };
+      if (msg.kind === "page_answers") {
+        if (keepPage(run, msg.page, run.fillPurpose || "application", now)) await save(run);
+        return { data: publicView(run) };
+      }
       if (msg.kind === "fill_done") {
         run.status = "running";
         run.pending = null;
@@ -689,6 +756,8 @@
         run.fillPurpose = "";
         record(run, "filled", `${FILLED[purpose] || FILLED.application}${n ? ` (${n} field${n === 1 ? "" : "s"})` : ""}`, "", now);
         await save(run);
+        tlog(tabId, `fill finished (${n} fields)`);
+        mark(tabId, "fill finished");
         schedule(tabId, SETTLE_MS);
       } else if (msg.kind === "final") {
         run.pauseSource = "fill";
@@ -734,8 +803,19 @@
       await adopt(run, d.sourceTabId, d.tabId, d.url);
     });
   }
+  if (chrome.webNavigation && chrome.webNavigation.onDOMContentLoaded) {
+    const where = (d) => `${d.frameId === 0 ? "page" : "frame"} ${hostOf(d.url) || d.url}`;
+    const watched = (d) => marks.has(d.tabId) && /^https?:/.test(d.url || "");
+    chrome.webNavigation.onDOMContentLoaded.addListener((d) => {
+      if (watched(d)) tlog(d.tabId, `${where(d)}: HTML ready`);
+    });
+    chrome.webNavigation.onCompleted.addListener((d) => {
+      if (watched(d)) tlog(d.tabId, `${where(d)}: fully loaded`);
+    });
+  }
   chrome.tabs.onUpdated.addListener(async (tabId, info) => {
     if (info.status !== "complete") return;
+    if (marks.has(tabId)) tlog(tabId, "Chrome: the tab finished loading");
     const run = await load(tabId);
     if (!run) return;
     if (run.status === "running" || run.status === "paused" && run.pauseKind === "loading") {

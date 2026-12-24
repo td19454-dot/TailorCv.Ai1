@@ -496,7 +496,7 @@ test('policy: the step log is bounded and the public view carries no ids or fing
   ok(run.steps.length <= 40);
   const view = P.publicView(run);
   eq(view.steps.length, 12);
-  deepEq(Object.keys(view).sort(), ['blockers', 'job', 'message', 'pauseSource', 'status', 'stepCount', 'steps']);
+  deepEq(Object.keys(view).sort(), ['blockers', 'job', 'message', 'pages', 'pauseSource', 'status', 'stepCount', 'steps']);
   eq(P.historyFor(run).length, 8);
 });
 
@@ -547,6 +547,57 @@ test('policy: creating an account waits for the password; once typed (or saved b
   eq(signIn.message, P.MSG.signIn);
   // A profile form's button never waits for a password.
   eq(P.fromModel(runOf(), signupSnap(), { action: 'click', id: 'e1', page: 'other', forms: { f1: 'profile' } }).type, 'click');
+});
+
+// Wipro's SuccessFactors sign-in page (Dec 2026): the model labelled the form
+// "sign_in" and still chose "Create an account", confidently. The person may
+// well have an account there, and Chrome's saved password is not on the page.
+const SIGN_IN_FORM = { id: 'f1', heading: 'Career Opportunities: Sign In', fieldCount: 2, hasPassword: true, passwordEmpty: true };
+const wiproSignIn = over => snapOf(Object.assign({
+  url: 'https://career55.sapsf.eu/careers?company=wiprolimitP2',
+  form: { present: false, ats: 'successfactors' },
+  flags: { password: true, signIn: true },
+  forms: [SIGN_IN_FORM],
+  elements: [
+    { id: 'e1', tag: 'input', text: 'Show', form: 'f1' },
+    { id: 'e2', tag: 'button', text: 'Sign In', form: 'f1' },
+    { id: 'e3', tag: 'a', text: 'Forgot your password?', form: 'f1' },
+    { id: 'e4', tag: 'a', text: 'Create an account', region: 'main' },
+  ],
+}, over));
+const createAccount = { action: 'click', id: 'e4', page: 'sign_in', forms: { f1: 'sign_in' },
+  confidence: 'high', reason: 'Choose Create an account to register and continue with the application.' };
+
+test('policy: on a sign-in page, "Create an account" waits for the person: sign in, or press Continue', () => {
+  const move = P.fromModel(runOf(), wiproSignIn(), createAccount);
+  eq(move.type, 'pause');
+  eq(move.message, P.MSG.signInOrCreate);
+  for (const text of ['Register', 'Sign up', 'New user? Register here', 'Create your profile', 'Sign-up']) {
+    const snap = wiproSignIn({ elements: [{ id: 'e4', tag: 'button', text }] });
+    eq(P.fromModel(runOf(), snap, createAccount).message, P.MSG.signInOrCreate, text);
+  }
+});
+
+test('policy: Continue pressed on that same sign-in page lets "Create an account" through', () => {
+  const run = runOf();
+  const snap = wiproSignIn();
+  run.gateClearedFp = P.fingerprint(snap);          // what AGENT_CONTINUE's clearGate records
+  const move = P.fromModel(run, snap, createAccount);
+  eq(move.type, 'click');
+  eq(move.id, 'e4');
+  // Continue on another page says nothing about this one.
+  const other = runOf();
+  other.gateClearedFp = 'some-other-page';
+  eq(P.fromModel(other, snap, createAccount).message, P.MSG.signInOrCreate);
+});
+
+test('policy: a sign-up page with no sign-in form is filled and its link followed as before', () => {
+  // Wipro's own Create an Account page: "Already a registered user? Please sign in" is a link, not a form.
+  const signup = signupSnap({ forms: [SIGNUP] });
+  eq(P.fromModel(runOf(), signup, { action: 'fill_form', form: 'f1', page: 'sign_in', forms: { f1: 'account' } }).type, 'fill');
+  // A "Register" link on a page with no sign-in form (a posting's header) is not held.
+  const posting = snapOf({ elements: [{ id: 'e1', tag: 'a', text: 'Register' }], forms: [APP_FORM] });
+  eq(P.fromModel(runOf(), posting, { action: 'click', id: 'e1', page: 'job_posting', forms: { f1: 'application' } }).type, 'click');
 });
 
 const finishSnap = (text, over) => snapOf(Object.assign({
@@ -710,6 +761,22 @@ test('snapshot: loading markers that are hidden, in the header, ours, or a step 
   eq(snapshot(doc).busy, '');
   doc.querySelector('[role="progressbar"]').removeAttribute('aria-valuenow');
   eq(snapshot(doc).busy, 'loading', 'a progress bar with no value only spins');
+});
+
+test('policy: a sign-up page\'s answers are never kept, a refill replaces its page, and at most 20 pages are', () => {
+  const run = { pages: [] };
+  ok(!P.keepPage(run, { key: 'a', rows: [{ label: 'Email', value: 'a@b.c' }] }, 'account', 1), 'a sign-up page is not kept');
+  ok(!P.keepPage(run, { key: 'b', rows: [] }, 'application', 1), 'a page with no answers is not kept');
+  P.keepPage(run, { key: 'x', title: 'Profile', rows: [{ label: 'Q', value: 'A' }] }, 'profile', 1);
+  P.keepPage(run, { key: 'x', title: 'Profile', rows: [{ label: 'Q', value: 'B' }] }, 'profile', 2);
+  eq(run.pages.length, 1);
+  eq(run.pages[0].rows[0].value, 'B', 'the refill replaced it');
+  for (let i = 0; i < 25; i++) P.keepPage(run, { key: `p${i}`, rows: [{ label: 'Q', value: 'A' }] }, 'application', i);
+  eq(run.pages.length, P.MAX_PAGES_KEPT);
+  eq(run.pages[0].key, 'p5', 'the oldest go first');
+  // Only a finished run shows them.
+  deepEq(P.publicView(Object.assign(P.newRun({ tabId: 1, now: 0 }), { pages: run.pages })).pages, []);
+  eq(P.publicView(Object.assign(P.newRun({ tabId: 1, now: 0 }), { pages: run.pages, status: 'done' })).pages.length, 20);
 });
 
 await run('agent');

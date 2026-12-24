@@ -9,7 +9,7 @@
   height: 100vh !important;
   display: flex !important;
   flex-direction: column !important;
-  background: linear-gradient(160deg, #0f1629, #0e1a2e) !important;
+  background: #000 !important;
   border: none !important;
   border-left: 1px solid rgba(79, 127, 255, 0.3) !important;
   border-radius: 0 !important;
@@ -22,6 +22,12 @@
   transition: transform 0.25s ease !important;
   overflow: hidden !important;
 }
+
+/* The page makes room for the open panel (content.js sets the attribute;
+   "0" when collapsed or the window is too narrow). The margin slides with
+   the panel's own 0.25s transform. */
+html[data-tcv-pushed] { transition: margin-right 0.25s ease !important; }
+html[data-tcv-pushed="1"] { margin-right: 380px !important; width: auto !important; }
 
 /* Header and tabs stay put; only this part scrolls. */
 .tcv-scroll {
@@ -155,11 +161,15 @@
   font-weight: 700 !important;
 }
 /* The employer's logo in the avatar tile, on white like most logos expect. */
+/* No padding, so a square logo fills the box edge to edge with no white rim.
+   The white stays behind it only so a transparent logo with dark lettering
+   doesn't vanish on the black panel. */
 .tcv-job-avatar.tcv-has-logo {
   background: #ffffff !important;
-  padding: 4px !important;
+  padding: 0 !important;
   overflow: hidden !important;
 }
+.tcv-job-avatar.tcv-has-logo img { border-radius: 0 !important; }
 .tcv-job-avatar img {
   width: 100% !important;
   height: 100% !important;
@@ -179,6 +189,12 @@
   margin-top: 3px !important;
   font-size: 12.5px !important;
   color: #7e8ba3 !important;
+}
+/* The company under the job title: on its own now, so a size up. */
+.tcv-job-meta.tcv-job-company {
+  font-size: 14.5px !important;
+  font-weight: 600 !important;
+  color: #aab6c8 !important;
 }
 .tcv-job-foot {
   padding: 10px 14px !important;
@@ -501,6 +517,18 @@
 .tcv-status-text.tcv-ok    { color: #86efac !important; }
 .tcv-status-text.tcv-error { color: #fca5a5 !important; }
 
+/* While "Authenticating" shows, the lock and its label sit in the middle of the panel, not at the top. */
+.tcv-scroll:has(> #tcvBody > .tcv-loading-anim) {
+  display: flex !important;
+  flex-direction: column !important;
+}
+#tcvBody:has(> .tcv-loading-anim) {
+  flex: 1 0 auto !important;
+  display: flex !important;
+  flex-direction: column !important;
+  justify-content: center !important;
+}
+
 .tcv-loading-anim {
   display: flex !important;
   align-items: center !important;
@@ -516,9 +544,9 @@
 
 .tcv-loading-label {
   text-align: center !important;
-  font-size: 13px !important;
+  font-size: 18px !important;
   font-weight: 600 !important;
-  color: #4ade80 !important;
+  color: #ffffff !important;
   padding-bottom: 24px !important;
 }
 
@@ -758,6 +786,42 @@
 .tcv-account-switch input:checked + .tcv-switch-track { background: #10b981 !important; }
 .tcv-account-switch input:checked + .tcv-switch-track::after { transform: translateX(13px) !important; }
 .tcv-account-switch input:disabled + .tcv-switch-track { opacity: 0.5 !important; }
+
+/* "Apply with tailored resume": under the main Start Application / Autofill button. */
+.tcv-resume-toggle {
+  position: relative !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 12px !important;
+  margin: 2px 4px 16px !important;
+  cursor: pointer !important;
+  line-height: 1.3 !important;
+}
+.tcv-resume-toggle input {
+  position: absolute !important;
+  opacity: 0 !important;
+  width: 0 !important;
+  height: 0 !important;
+}
+.tcv-resume-toggle-text {
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 2px !important;
+  min-width: 0 !important;
+}
+.tcv-resume-toggle-title {
+  font-size: 13.5px !important;
+  font-weight: 600 !important;
+  color: #e2e8f0 !important;
+}
+.tcv-resume-toggle-sub {
+  font-size: 12px !important;
+  color: #8b97ab !important;
+}
+.tcv-resume-toggle input:checked + .tcv-switch-track { background: #6a04cf !important; }
+.tcv-resume-toggle input:checked + .tcv-switch-track::after { transform: translateX(13px) !important; }
+.tcv-resume-toggle input:focus-visible + .tcv-switch-track { outline: 2px solid #a78bfa !important; outline-offset: 2px !important; }
 
 .tcv-changes-panel {
   padding: 0 !important;
@@ -1266,11 +1330,79 @@
 .tcv-af-auto-done { background: rgba(34,197,94,0.10) !important; border-color: rgba(34,197,94,0.35) !important; }
 .tcv-af-auto-title { font-weight: 700 !important; font-size: 13px !important; margin-bottom: 4px !important; }
 .tcv-af-auto-msg { color: #cbd5e1 !important; margin-bottom: 6px !important; }
+/* The finished agent card's job line ("Applied AI Engineer · OpenAI"): its
+   subtitle under "Ready to submit". Other states keep the plain line. */
+.tcv-af-auto-done .tcv-af-auto-msg.tcv-agent-job { font-size: 14px !important; font-weight: 600 !important; color: #e2e8f0 !important; }
 .tcv-af-auto-list { margin: 4px 0 8px 16px !important; padding: 0 !important; color: #cbd5e1 !important; }
 .tcv-af-auto-list li { margin: 2px 0 !important; }
 .tcv-af-auto-list a { color: #93c5fd !important; text-decoration: underline !important; }
 .tcv-af-auto-actions { display: flex !important; gap: 8px !important; flex-wrap: wrap !important; }
 .tcv-af-auto-actions .tcv-btn { flex: 1 1 auto !important; margin-bottom: 0 !important; }
+
+/* "Ready to submit": the animated tick before the title (ui.js doneTick).
+   Geometry and timing are icons/success-tick.lottie.json's (56×56, 48 fps; all
+   motion over its first 19 frames = 0.396s): the disc scales 0 → 111% → 100%,
+   and from frame 12 the tick's stroke sweeps on, trimmed to 86% of its length.
+   The ANIMATED properties (transform, stroke-dash*) carry no !important: an
+   important declaration outranks the animation and would freeze it. */
+.tcv-af-auto-title-done {
+  display: flex !important;
+  align-items: center !important;
+  gap: 10px !important;
+  font-size: 16px !important;
+  margin-bottom: 6px !important;
+}
+.tcv-done-tick {
+  display: block !important;
+  flex: 0 0 32px !important;
+  width: 32px !important;
+  height: 32px !important;
+  overflow: visible !important;
+}
+.tcv-done-tick-disc {
+  fill: #51cc26 !important;
+  stroke: none !important;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+.tcv-done-tick-mark {
+  fill: none !important;
+  stroke: #ffffff !important;
+  stroke-width: 4.01 !important;
+  stroke-linecap: butt !important;
+  stroke-linejoin: miter !important;
+  stroke-dasharray: 86 200;
+  stroke-dashoffset: 0;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .tcv-done-tick:not(.tcv-done-tick-still) .tcv-done-tick-disc { animation: tcv-tick-pop 0.396s both !important; }
+  .tcv-done-tick:not(.tcv-done-tick-still) .tcv-done-tick-mark { animation: tcv-tick-draw 0.396s linear both !important; }
+}
+@keyframes tcv-tick-pop {
+  0%     { transform: scale(0);     animation-timing-function: cubic-bezier(0.706, 0.004, 0.667, 1); }
+  63.16% { transform: scale(1.114); animation-timing-function: cubic-bezier(0.333, 0, 0.105, 0.984); }
+  100%   { transform: scale(1); }
+}
+/* Sampled every half frame from the file's trim-path keyframes (end 0 → 86%
+   eased, offset 0 → 60° → 0), as dash length and dash offset on pathLength 100. */
+@keyframes tcv-tick-draw {
+  0%, 63.15% { opacity: 0; stroke-dasharray: 69.18 200; stroke-dashoffset: -10.80; }
+  63.16% { opacity: 1; stroke-dasharray: 69.18 200; stroke-dashoffset: -10.80; }
+  65.79% { stroke-dasharray: 71.84 200; stroke-dashoffset: -13.06; }
+  68.42% { stroke-dasharray: 74.21 200; stroke-dashoffset: -14.93; }
+  71.05% { stroke-dasharray: 76.29 200; stroke-dashoffset: -16.20; }
+  73.68% { stroke-dasharray: 78.14 200; stroke-dashoffset: -16.67; }
+  76.32% { stroke-dasharray: 79.75 200; stroke-dashoffset: -16.20; }
+  78.95% { stroke-dasharray: 81.14 200; stroke-dashoffset: -14.93; }
+  81.58% { stroke-dasharray: 82.34 200; stroke-dashoffset: -13.06; }
+  84.21% { stroke-dasharray: 83.36 200; stroke-dashoffset: -10.80; }
+  86.84% { stroke-dasharray: 84.19 200; stroke-dashoffset: -8.33; }
+  89.47% { stroke-dasharray: 84.86 200; stroke-dashoffset: -5.87; }
+  92.11% { stroke-dasharray: 85.37 200; stroke-dashoffset: -3.60; }
+  94.74% { stroke-dasharray: 85.72 200; stroke-dashoffset: -1.73; }
+  97.37% { stroke-dasharray: 85.93 200; stroke-dashoffset: -0.47; }
+  100%   { opacity: 1; stroke-dasharray: 86 200; stroke-dashoffset: 0; }
+}
 
 /* ── Apply agent: its step log ── */
 .tcv-agent-steps {
@@ -1290,6 +1422,40 @@
 .tcv-agent-steps li:last-child { border-bottom: 0 !important; color: #e2e8f0 !important; }
 .tcv-agent-step-icon { flex: 0 0 16px !important; text-align: center !important; }
 .tcv-agent-step-why { display: block !important; color: #94a3b8 !important; font-size: 11px !important; }
+
+/* ── The agent's finished screen: earlier pages and the step log, folded ── */
+.tcv-af-pages { margin: 6px 0 10px !important; }
+.tcv-af-fold {
+  margin-bottom: 8px !important;
+  border-radius: 12px !important;
+  background: rgba(255,255,255,0.035) !important;
+  border: 1px solid rgba(148,163,184,0.12) !important;
+  overflow: hidden !important;
+}
+.tcv-af-fold > summary {
+  display: flex !important;
+  align-items: center !important;
+  flex-wrap: wrap !important;
+  gap: 6px !important;
+  list-style: none !important;
+  cursor: pointer !important;
+  padding: 10px 12px !important;
+  font-size: 12.5px !important;
+  font-weight: 600 !important;
+  color: #e2e8f0 !important;
+}
+.tcv-af-fold > summary::-webkit-details-marker { display: none !important; }
+.tcv-af-fold > summary::before {
+  content: "▸" !important;
+  color: #8da3c6 !important;
+  transition: transform 0.15s ease !important;
+}
+.tcv-af-fold[open] > summary::before { transform: rotate(90deg) !important; }
+.tcv-af-fold > summary .tcv-af-summary-pill { padding: 1px 8px !important; font-size: 11px !important; }
+.tcv-af-fold[open] > :not(summary) { margin-left: 10px !important; margin-right: 10px !important; }
+.tcv-af-fold .tcv-af-group { margin-bottom: 8px !important; }
+.tcv-af-fold .tcv-agent-steps { margin: 0 12px 10px !important; }
+.tcv-af-fold .tcv-af-note { margin-bottom: 10px !important; }
 
 /* ── Job review form (Tailor tab on a page that only holds the application) ── */
 .tcv-review-banner {
@@ -1517,7 +1683,7 @@
   bottom: 0 !important;
   padding: 12px 0 4px !important;
   margin-top: 4px !important;
-  background: linear-gradient(180deg, rgba(15,23,42,0), #0f172a 35%) !important;
+  background: linear-gradient(180deg, rgba(0,0,0,0), #000 35%) !important;
   z-index: 2 !important;
 }
 .tcv-af-next-bar .tcv-btn { margin-bottom: 0 !important; }
@@ -1708,17 +1874,44 @@
 }
 .tcv-btn.tcv-btn-outline-accent:hover:not(:disabled) { background: rgba(96,165,250,0.08) !important; color: #93c5fd !important; opacity: 1 !important; }
 
-/* ── Header in the same blue as the rest ── */
-.tcv-logo-icon { filter: hue-rotate(-42deg) saturate(1.1) !important; }
+/* ── Header: the logo mark keeps its own TailorCV purple (no hue filter),
+   the name is a cool white, and the account button matches the mark. ── */
 .tcv-logo {
-  background: linear-gradient(135deg, #93c5fd, #3b82f6) !important;
-  -webkit-background-clip: text !important;
-  background-clip: text !important;
+  background: none !important;
+  color: #f1f5f9 !important;
+  -webkit-text-fill-color: #f1f5f9 !important;
 }
-.tcv-account-btn { background: linear-gradient(180deg, #3b82f6, #1d4ed8) !important; }
+.tcv-account-btn { background: linear-gradient(180deg, #7a1ae6, #6a04cf) !important; }
 /* Line icons inside text buttons */
 .tcv-ico { width: 15px !important; height: 15px !important; flex: 0 0 15px !important; vertical-align: -2px !important; margin-right: 6px !important; display: inline-block !important; }
 .tcv-btn .tcv-ico { stroke: currentColor !important; fill: none !important; }
+/* Tailor button: the label keeps its text, the icon beside it is a round
+   download button (dark circle, lilac arrow over a tray) that turns purple
+   on hover, with the arrow dropping in. */
+#tcvTailorBtn { display: flex !important; align-items: center !important; justify-content: center !important; gap: 10px !important; }
+#tcvTailorBtn .tcv-dl-circle {
+  width: 38px !important; height: 38px !important; flex: 0 0 38px !important;
+  border-radius: 50% !important;
+  background-color: #1b1b1b !important;
+  box-shadow: 2px 2px 10px rgba(0,0,0,0.11) !important;
+  display: flex !important; flex-direction: column !important;
+  align-items: center !important; justify-content: center !important;
+  transition: background-color .3s !important;
+}
+#tcvTailorBtn .tcv-dl-arrow { width: 11px !important; height: 14px !important; display: block !important; fill: #6a04cf !important; stroke: none !important; }
+#tcvTailorBtn .tcv-dl-tray {
+  display: block !important; box-sizing: border-box !important;
+  width: 16px !important; height: 5px !important; margin-top: 1px !important;
+  border: 2px solid #6a04cf !important; border-top: none !important;
+  transition: border-color .3s !important;
+}
+#tcvTailorBtn:hover:not(:disabled) .tcv-dl-circle { background-color: #6a04cf !important; }
+#tcvTailorBtn:hover:not(:disabled) .tcv-dl-arrow { fill: #ffffff !important; }
+#tcvTailorBtn:hover:not(:disabled) .tcv-dl-tray { border-color: #ebebeb !important; }
+@media (prefers-reduced-motion: no-preference) {
+  #tcvTailorBtn:hover:not(:disabled) .tcv-dl-arrow { animation: tcv-dl-drop .6s cubic-bezier(.25,.46,.45,.94) both !important; }
+}
+@keyframes tcv-dl-drop { 0% { transform: translateY(-10px); opacity: 0; } 100% { transform: translateY(0); opacity: 1; } }
 
 /* Launcher tab: stretches out on hover, drags up/down the right edge */
 #tailorcv-launcher {

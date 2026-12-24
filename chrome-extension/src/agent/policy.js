@@ -38,6 +38,7 @@ export const MSG = {
   easyApply: 'This job uses LinkedIn Easy Apply. The agent only handles applications on the company’s own site — fill this one on LinkedIn.',
   typePassword: 'Type a password for your new account (in both boxes if asked), then press Continue — the agent creates the account.',
   signIn: 'Sign in on this page, then press Continue.',
+  signInOrCreate: 'Sign in here if you already have an account. No account yet? Press Continue and I’ll create one.',
   code: 'Enter the verification code you were sent, then press Continue.',
   steps: `Stopped after ${MAX_STEPS} steps — check where the application is, then press Continue.`,
   time: 'This application has been running for 20 minutes — check where it is, then press Continue.',
@@ -94,6 +95,7 @@ export function newRun({ tabId, job, now }) {
     gateClearedFp: '',
     fillPurpose: '',          // what the fill under way is: application | profile | account
     pending: null,            // { kind: 'click', fp, label, at, expectTab } | { kind: 'fill', key, at }
+    pages: [],                // each filled page's answers, for the finished screen (keepPage)
   };
 }
 
@@ -212,6 +214,26 @@ function passwordPause(el, snap, resp) {
   return pause(purpose === 'account' ? MSG.typePassword : MSG.signIn);
 }
 
+// A control that starts a new account: "Create an account", "Register",
+// "Sign up", "New user". Wipro's sign-in page (Dec 2026).
+const CREATE_ACCOUNT_RE = /\b(create\s+(an\s+|your\s+|a\s+new\s+|new\s+)?(account|profile)|register|sign\s*-?\s*up|new\s+(user|candidate)|join\s+now)\b/i;
+
+/**
+ * The pause before leaving a sign-in page for a new account. The model read
+ * Wipro's "Sign In" form as one and still chose "Create an account" (Dec
+ * 2026): it cannot know whether the person already has an account there, and
+ * the browser's saved email and password are not on the page it reads. So the
+ * person decides: they sign in, or press Continue on this same page, which
+ * lets the click through (gateClearedFp).
+ */
+function signInFirst(run, el, snap, resp) {
+  if (!CREATE_ACCOUNT_RE.test(`${el.text || ''} ${el.aria || ''}`)) return null;
+  const purposes = Object.values((resp && resp.forms) || {});
+  if (!purposes.includes('sign_in')) return null;
+  if (run && run.gateClearedFp && run.gateClearedFp === fingerprint(snap)) return null;
+  return pause(MSG.signInOrCreate);
+}
+
 /**
  * The model's answer, checked against the page it was given. Mirrors the
  * server's own check (routers/extension_agent.py sanitize_decision) so a
@@ -230,6 +252,8 @@ export function fromModel(run, snap, resp) {
     if ((el.forbidden && !finish) || el.disabled) return pause(MSG.unsure);
     const waitForPassword = passwordPause(el, snap, r);
     if (waitForPassword) return waitForPassword;
+    const askFirst = signInFirst(run, el, snap, r);
+    if (askFirst) return askFirst;
     if (run.clicked[clickKey(fingerprint(snap), el)]) return pause(MSG.repeat);
     const move = { type: 'click', id: el.id, label: el.text || el.aria, reason };
     if (finish) move.finishForm = el.form;
@@ -266,6 +290,31 @@ export function noteClickOutcome(run, snap) {
   return run.noProgress >= MAX_NO_PROGRESS ? 'stuck' : 'same';
 }
 
+export const MAX_PAGES_KEPT = 20;
+const MAX_ROWS_KEPT = 150;
+
+/**
+ * Keep one filled page's answers (content.js sends them as 'page_answers'):
+ * the page's own script is gone once the form moves on, and the finished
+ * screen lists every page. A page filled again replaces its record. Sign-up
+ * pages are not kept: nothing on them to review, and they may hold an email
+ * and a password. The run is in chrome.storage.session, so these never leave
+ * the browser and go with the run.
+ */
+export function keepPage(run, page, purpose, now) {
+  if (!run || !page || purpose === 'account') return false;
+  const key = String(page.key || '');
+  const rows = Array.isArray(page.rows) ? page.rows.slice(0, MAX_ROWS_KEPT) : [];
+  if (!key || !rows.length) return false;
+  if (!Array.isArray(run.pages)) run.pages = [];
+  const record = { key, title: String(page.title || '').slice(0, 80), purpose: purpose || 'application', rows, at: now || 0 };
+  const at = run.pages.findIndex(p => p.key === key);
+  if (at >= 0) run.pages[at] = record;
+  else run.pages.push(record);
+  if (run.pages.length > MAX_PAGES_KEPT) run.pages.splice(0, run.pages.length - MAX_PAGES_KEPT);
+  return true;
+}
+
 /** What the sidebar shows of a run. */
 export function publicView(run) {
   if (!run) return null;
@@ -278,6 +327,8 @@ export function publicView(run) {
            url: (run.job && run.job.url) || '' },
     steps: run.steps.slice(-12),
     stepCount: run.stepCount,
+    // Every page's answers, only once it is done: renders mid-run stay small.
+    pages: run.status === 'done' ? (run.pages || []) : [],
   };
 }
 

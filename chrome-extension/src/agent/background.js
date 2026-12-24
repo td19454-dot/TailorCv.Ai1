@@ -43,6 +43,29 @@ const RELOOKS = 2;
 const key = tabId => `tcv_agent:${tabId}`;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
+// ── timing log ─────────────────────────────────────────────────────────────
+// One line per event in this worker's console, timed from the agent's last
+// action (a tab opened, a click, a fill finished), so a slow step splits into
+// the page loading, its frames loading, the agent's own waits and the AI call.
+const marks = new Map();
+function mark(tabId, why) {
+  if (tabId == null) return;
+  marks.set(tabId, Date.now());
+  console.info(`[TailorCV agent] ── ${why} (tab ${tabId}) — timing from here`);
+}
+function tlog(tabId, msg) {
+  const t0 = marks.get(tabId);
+  console.info(`[TailorCV agent] ${t0 ? `+${((Date.now() - t0) / 1000).toFixed(1)}s ` : ''}${msg}`);
+}
+function snapLine(snap) {
+  if (!snap) return 'no snapshot';
+  const f = snap.form || {};
+  const form = f.present
+    ? `form: ${f.ats || '?'}${f.framed ? ' in a frame' : ''}, ${f.fieldCount || 0} fields, ${f.certain ? 'recognised' : 'not recognised'}`
+    : 'no form yet';
+  return `${form}; ${(snap.elements || []).length} controls${snap.busy ? `; busy (${snap.busy})` : ''}`;
+}
+
 async function load(tabId) {
   if (tabId == null) return null;
   const stored = await chrome.storage.session.get(key(tabId));
@@ -129,6 +152,7 @@ function hostOf(url) {
 async function adopt(run, fromTab, toTabId, url) {
   if (fromTab === toTabId) return;
   const host = hostOf(url) || 'the new tab';
+  mark(toTabId, `opened ${host}`);
   await render(run, { status: 'moved', message: `Continuing in the ${host} tab.` });
   run.tabId = toTabId;
   run.pending = null;
@@ -171,13 +195,17 @@ async function settled(tabId, first) {
   const deadline = Date.now() + TIMING.LOAD_WAIT_MS;
   for (;;) {
     const fp = P.fingerprint(snap);
-    if (P.readable(snap) && fp === prevFp && !snap.busy) return snap;
-    if (Date.now() >= deadline) return P.readable(snap) ? snap : null;
+    if (P.readable(snap) && fp === prevFp && !snap.busy) { tlog(tabId, 'page settled (two reads agree)'); return snap; }
+    if (Date.now() >= deadline) {
+      tlog(tabId, `stopped waiting for the page to settle (${TIMING.LOAD_WAIT_MS / 1000}s)`);
+      return P.readable(snap) ? snap : null;
+    }
     prevFp = fp;
     await sleep(TIMING.READ_MS);
     const fresh = await load(tabId);
     if (!fresh || fresh.status !== 'running') return 'gone';
     snap = (await snapshotOf(tabId)) || snap;
+    tlog(tabId, `read — ${snapLine(snap)}${P.fingerprint(snap) === fp ? '' : ' (changed since the last read)'}`);
   }
 }
 
@@ -211,12 +239,14 @@ async function advance(tabId) {
     if (!run) return;
     if (run.status === 'paused' && run.pauseKind === 'loading' && !(await resumeIfDrawn(run))) return;
     if (run.status !== 'running') return;
+    tlog(tabId, 'step starts');
 
     if (!(await pageReady(tabId))) {
       await pauseRun(run, 'This page didn’t load TailorCV. Reload it, then press Continue.');
       return;
     }
     let snap = await snapshotOf(tabId);
+    tlog(tabId, `first read — ${snapLine(snap)}`);
     if (!snap) {
       await pauseRun(run, P.MSG.unsure);
       return;
@@ -236,6 +266,7 @@ async function advance(tabId) {
         if (!fresh || fresh.status !== 'running') return;   // adopted by another tab, or stopped
         snap = (await snapshotOf(tabId)) || snap;
       }
+      tlog(tabId, `click wait over — the page ${P.fingerprint(snap) === run.pending.fp ? 'looks unchanged' : 'changed'}`);
     }
 
     // Judge the page only once it has drawn. A blank page never goes to the
@@ -276,10 +307,14 @@ async function advance(tabId) {
     }
 
     let move = P.decide(run, snap, Date.now());
+    if (move.type !== 'ask_model') tlog(tabId, `decided in code, no AI call: ${move.type}`);
     for (let look = 0; move.type === 'ask_model'; look++) {
       await render(run, { message: 'Reading the page…' });
+      tlog(tabId, 'asking the AI…');
+      const askedAt = Date.now();
       const res = await askModel(run, snap);
       move = res.error ? { type: 'pause', message: res.error } : P.fromModel(run, snap, res.data);
+      tlog(tabId, `AI answered in ${((Date.now() - askedAt) / 1000).toFixed(1)}s: ${move.type}`);
       if (res.error || move.type !== 'pause' || look >= RELOOKS) break;
       // About to stop and ask the person. A page still drawing when it was read
       // looks like nothing to do: Abbott's posting showed only its careers shell
@@ -371,6 +406,7 @@ async function execute(run, snap, move) {
     run.pending = { kind: 'click', fp, label: res.label || move.label, at: now, expectTab: false };
     await save(run);
     await render(run);
+    mark(run.tabId, `clicked “${res.label || move.label}”`);
     schedule(run.tabId, CLICK_SETTLE_MS);
   }
 }
@@ -470,6 +506,7 @@ async function handleMessage(msg, sender) {
       run.pending = { kind: 'click', fp: String(msg.fp || ''), label: clicked.label || 'Apply', at: now, expectTab: true };
       await save(run);
       await render(run);
+      mark(tabId, `clicked “${clicked.label || 'Apply'}” on the posting`);
       schedule(tabId, CLICK_SETTLE_MS);
     } else {
       await save(run);
@@ -527,6 +564,11 @@ async function handleMessage(msg, sender) {
 
   if (msg.type === 'AGENT_EVENT') {
     if (run.status !== 'filling' && run.status !== 'paused') return { data: P.publicView(run) };
+    if (msg.kind === 'page_answers') {
+      // A filled page's answers, kept for the finished screen.
+      if (P.keepPage(run, msg.page, run.fillPurpose || 'application', now)) await save(run);
+      return { data: P.publicView(run) };
+    }
     if (msg.kind === 'fill_done') {
       run.status = 'running';
       run.pending = null;
@@ -542,6 +584,8 @@ async function handleMessage(msg, sender) {
       run.fillPurpose = '';
       P.record(run, 'filled', `${FILLED[purpose] || FILLED.application}${n ? ` (${n} field${n === 1 ? '' : 's'})` : ''}`, '', now);
       await save(run);
+      tlog(tabId, `fill finished (${n} fields)`);
+      mark(tabId, 'fill finished');
       schedule(tabId, SETTLE_MS);
     } else if (msg.kind === 'final') {
       // Workday / Oracle's own loop reached Review and drew its results there.
@@ -595,8 +639,19 @@ if (chrome.webNavigation && chrome.webNavigation.onCreatedNavigationTarget) {
   });
 }
 
+// Page and frame loads, for the timing log only: the HTML ready (DOMContentLoaded)
+// and everything loaded, per frame, so an embedded form's own load shows apart
+// from its host page's.
+if (chrome.webNavigation && chrome.webNavigation.onDOMContentLoaded) {
+  const where = d => `${d.frameId === 0 ? 'page' : 'frame'} ${hostOf(d.url) || d.url}`;
+  const watched = d => marks.has(d.tabId) && /^https?:/.test(d.url || '');
+  chrome.webNavigation.onDOMContentLoaded.addListener(d => { if (watched(d)) tlog(d.tabId, `${where(d)}: HTML ready`); });
+  chrome.webNavigation.onCompleted.addListener(d => { if (watched(d)) tlog(d.tabId, `${where(d)}: fully loaded`); });
+}
+
 chrome.tabs.onUpdated.addListener(async (tabId, info) => {
   if (info.status !== 'complete') return;
+  if (marks.has(tabId)) tlog(tabId, 'Chrome: the tab finished loading');
   const run = await load(tabId);
   if (!run) return;
   // A load in a tab paused on a blank page (a redirect to the real careers

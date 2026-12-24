@@ -336,6 +336,38 @@ test('a Workday / Oracle hand-off that pauses and resumes is reported as such â€
   eq(env.calls, 0, 'no model call: Oracle\'s own loop drove it');
 });
 
+test('every filled page\'s answers are kept with the run, and shown only once it is done', async () => {
+  const WD = snap({ url: 'https://pwc.wd3.myworkdayjobs.com/en-US/Global_Experienced_Careers/job/1/apply',
+    form: { present: true, fieldCount: 6, ats: 'workday', certain: true },
+    forms: [{ id: 'f1', heading: 'My Information', fieldCount: 6, pipeline: true }] });
+  const pages = {};
+  const env = fakeChrome(pages, []);
+  const agent = loadBundle(env);
+  pages[21] = fakePage([WD], {});
+  const tab = { tab: { id: 21 } };
+  await agent.handleMessage({ type: 'AGENT_START', job: { role: 'Analyst', company: 'PwC' } }, tab);
+  await waitFor(() => env.store['tcv_agent:21'].status === 'filling', 8000, 'filling');
+  const page = (key, title, rows) => ({ type: 'AGENT_EVENT', kind: 'page_answers', page: { key, title, rows } });
+  const row = (label, value, action, source) => ({ label, value, action: action || 'fill', source: source || 'profile', reason: '' });
+
+  let res = await agent.handleMessage(page('wd#My Information', 'My Information', [row('Legal Name', 'Ada Lovelace')]), tab);
+  deepEq(res.data.pages, [], 'mid-run renders carry no answers');
+  await agent.handleMessage(page('wd#Application Questions', 'Application Questions',
+    [row('Notice period', '30 days', 'suggest', 'ai')]), tab);
+  // The same page again (a refill): replaced, not added.
+  await agent.handleMessage(page('wd#My Information', 'My Information',
+    [row('Legal Name', 'Ada Lovelace'), row('Phone', '+91 9876543210')]), tab);
+  // Nothing to keep: a page with no answers.
+  await agent.handleMessage(page('wd#Review', 'Review', []), tab);
+  const kept = env.store['tcv_agent:21'].pages;
+  deepEq(kept.map(p => [p.key, p.rows.length]), [['wd#My Information', 2], ['wd#Application Questions', 1]]);
+
+  res = await agent.handleMessage({ type: 'AGENT_EVENT', kind: 'final' }, tab);
+  eq(res.data.status, 'done');
+  deepEq(res.data.pages.map(p => p.title), ['My Information', 'Application Questions'], 'the done view lists every page, oldest first');
+  eq(res.data.pages[1].rows[0].source, 'ai');
+});
+
 test('closing the tab drops the run', async () => {
   const pages = {};
   const env = fakeChrome(pages, []);

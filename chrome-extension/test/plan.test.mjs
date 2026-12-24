@@ -546,7 +546,7 @@ test('a field already holding a value is left alone', () => {
 test('a field the FORM is rejecting is re-filled, not skipped', () => {
   const d = one(field('Phone', { value: '+246 8240044652', filled: true, invalid: true }));
   eq(d.action, p.FILL, 'a rejected value must be rewritten');
-  eq(d.value, '+919876543210');
+  eq(d.value, '+91 9876543210');
 });
 
 test('a registered field the page still shows is skipped', () => {
@@ -1419,8 +1419,28 @@ test('an unparseable date is asked rather than written as junk', () => {
   eq(d.value, '');
 });
 
-test('a phone field gets E.164 by default', () => {
-  eq(one(field('Phone Number', { hints: { type: 'tel' } })).value, '+919876543210');
+test('a phone field gets the dial code, a space, then the number by default', () => {
+  eq(one(field('Phone Number', { hints: { type: 'tel' } })).value, '+91 9876543210');
+  eq(one(field('Phone*Please list your phone number including country code', { hints: { type: 'tel' } })).value, '+91 9876543210');
+});
+
+test('a phone box with no room for the space gets the number run together', () => {
+  eq(one(field('Phone Number', { hints: { type: 'tel', maxLength: 13 } })).value, '+919876543210');
+  eq(one(field('Phone Number', { hints: { type: 'tel', pattern: '\\+?[0-9]+' } })).value, '+919876543210');
+  eq(one(field('Phone Number', { hints: { type: 'tel', maxLength: 20 } })).value, '+91 9876543210');
+});
+
+test('a phone box that takes no dial code gets the national number', () => {
+  // What's APP Number: a number-only box, no "+", no spaces.
+  eq(one(field("What's APP Number*Please list your what's app number", { hints: { type: 'number' } })).value, '9876543210');
+  eq(one(field('WhatsApp Number', { hints: { type: 'number' } })).value, '9876543210');
+  eq(one(field('Mobile number (without country code)')).value, '9876543210');
+  eq(one(field('Mobile Number (10 digits)')).value, '9876543210');
+  eq(one(field('Phone', { hints: { type: 'number' } })).value, '9876543210');
+  // A WhatsApp box that takes text takes the whole number.
+  eq(one(field('WhatsApp Number')).value, '+91 9876543210');
+  // A model's "+91…" into a number-only box: never the dial code run into it.
+  eq(p.coerce('+919876543210', { label: 'Alternate contact', kind: 'text', hints: { type: 'number' } }), '9876543210');
 });
 
 test('a phone field beside a country widget gets the national number', () => {
@@ -1480,7 +1500,7 @@ test('an experience dropdown fills with its band; a combobox is opened and read 
   eq(sel.value, '1-3 Years');
   const combo = p.decide([field('1. Total Experience*', { kind: 'combobox', required: true })], ctx, null, null)[0];
   eq(combo.action, p.FILL);
-  deepEq(combo.readFirst, { key: 'years_of_experience', stored: '2' });
+  deepEq(combo.readFirst, { key: 'years_of_experience', stored: '2', label: '1. Total Experience*' });
 });
 
 test('a value longer than maxLength is truncated, but prose is not', () => {
@@ -1947,6 +1967,29 @@ test('a current salary has no profile field: asked here, never sent to the model
   for (const label of ['Please rate your last project', 'How would you rate your previous manager?', 'What was your last pay grade level?']) {
     notOk(ask(label).sensitive === 'salary', label);
   }
+});
+
+test('a current salary on the profile fills current-salary questions, and never an expected one', () => {
+  const bank = { full_name: 'A B', expected_salary: '12 LPA', current_salary: '8 LPA' };
+  const one = label => p.decide([field(label, { required: true })], { answerBank: bank, hasResume: true }, null, null)[0];
+  for (const label of ['What is your current annual base salary? (INR) *', 'Current CTC *', 'What is your present salary?*',
+                       'What was your last drawn salary?*', 'Previous compensation*', 'Existing CTC*', 'Current Compensation']) {
+    const d = one(label);
+    eq(d.sensitive, 'salary', label);
+    eq(d.action, p.FILL, `${label} -> ${d.action}: ${d.reason}`);
+    eq(d.value, '8 LPA', label);
+    eq(d.source, 'profile', label);
+    eq(p.fieldsForServer([d]).length, 0, `${label}: not sent to the model`);
+  }
+  for (const label of ['Please confirm your expected annual base salary? (INR) *', 'Desired salary', 'What is your expected CTC?',
+                       'What are your salary expectations?', 'Expected compensation']) {
+    eq(one(label).value, '12 LPA', label);
+  }
+  // Only a current salary saved: an expected-salary question is not given it.
+  const onlyCurrent = p.decide([field('Desired salary', { required: true })],
+    { answerBank: { full_name: 'A B', current_salary: '8 LPA' }, hasResume: true }, null, null)[0];
+  eq(onlyCurrent.action, p.PROFILE, onlyCurrent.reason);
+  notOk(onlyCurrent.value);
 });
 
 test('Nike: a work-authorization list worded "Yes, without restriction" takes that option', () => {
@@ -2472,6 +2515,69 @@ test('a degree list worded by ISCED level takes the option at the same level', (
   // No single level: left for the model to choose, never a guess here.
   eq(pick('Diploma in Mechanical Engineering'), null);
   eq(pick('JD'), null);
+});
+
+// A box that asks only for a year takes only the year: "date" in Greenhouse's
+// "End date year" made the model's 2027 into "01/01/2027", which its number
+// input refused (Databricks, Dec 2026).
+test('a year-only box gets the year, not a full date', () => {
+  const box = (label, hints) => ({ kind: 'text', label, hints: hints || {} });
+  eq(p.coerce('2027', box('End date year*', { type: 'number' })), '2027');
+  eq(p.coerce('2023', box('Start date year*', { type: 'number' })), '2023');
+  eq(p.coerce('May 2027', box('Graduation year')), '2027');
+  eq(p.coerce('2027', box('Passing out', { placeholder: 'YYYY' })), '2027');
+  eq(p.coerce('Immediately', box('End date year*', { type: 'number' })), null, 'no year: ask');
+  // Untouched: real dates, and numbers that are not years.
+  eq(p.coerce('Jun 2024', box('Start date', { type: 'date' })), '2024-06-01');
+  eq(p.coerce('2024-06-15', box('Start date')), '06/15/2024');
+  eq(p.coerce('2024-06-15', box('Start date year', { type: 'date' })), '2024-06-15');
+  eq(p.coerce('5', box('Years of experience', { type: 'number' })), '5');
+  eq(p.coerce('06/2024', box('Month and year', { placeholder: 'MM/YYYY' })), '06/2024');
+  // A date picker whose label says "year": still a date (Deloitte, Oct 2026).
+  eq(p.coerce('2022', box('Year of Award of Fellowship', { format: 'MM/dd/yyyy' })), '01/01/2022');
+});
+
+// The profile's years against a Yes / No "minimum of N years" question: the
+// number the question names decides. A stored "1" read as "true" and pressed
+// Yes on "minimum of 3 years"; every other number fell to No, 5 included
+// (Protegrity on Ashby, Dec 2026).
+test('years of experience against a Yes / No question compare with its number', () => {
+  const yn = ['Yes', 'No'].map(o => ({ value: o, label: o }));
+  const ask = (label, years, kind) => p.decide([field(label, { kind: kind || 'choice', required: true, options: yn })],
+    { answerBank: Object.assign({}, BANK, { years_of_experience: years }) }, null, null)[0];
+  const q3 = 'Do you have a minimum of 3 years experience?';
+  for (const [y, want] of [['0', 'No'], ['1', 'No'], ['2', 'No'], ['3', 'Yes'], ['5', 'Yes'], ['1.5', 'No']]) {
+    const d = ask(q3, y);
+    eq(d.action, p.FILL, `${y} years`);
+    eq(d.value, want, `${y} years: ${want}`);
+  }
+  eq(ask(q3, '1', 'radio').value, 'No', 'radios too');
+  eq(ask('Do you have more than 3 years of experience?', '3').value, 'No');
+  eq(ask('Do you have more than 3 years of experience?', '4').value, 'Yes');
+  eq(ask('Do you have more than 3+ years of experience?', '3').value, 'Yes', '"3+" is three or more');
+  eq(ask('Do you have at least 5 years of experience?', '4').value, 'No');
+  eq(ask('Do you have 2 or more years of experience?', '2').value, 'Yes');
+  eq(ask('Do you have less than 2 years of experience?', '1').value, 'Yes');
+  eq(ask('Do you have 3 years of experience?', '1').value, 'No');
+  // No number in the question: not the profile's to answer.
+  const vague = ask('Do you have professional work experience?', '1');
+  ok(!(vague.action === p.FILL && vague.source === 'profile'), `${vague.action} ${vague.value} ${vague.source}`);
+  // A dropdown (Databricks' Greenhouse list), through the writer's read-first path.
+  eq(p.coerce('2', { kind: 'combobox', label: 'Do you have more than 3+ years of experience?',
+    options: ['Yes', 'No'], candidateKey: 'years_of_experience' }), 'No');
+  // Untouched: a lone tickbox still ticks on "1", and year bands still choose a band.
+  eq(p.coerce('1', { kind: 'checkbox', options: [] }), 'yes');
+  eq(p.experienceBand('2', ['0-1 Years', '1-3 Years', '3-5 Years']), '1-3 Years');
+});
+
+test('yearsAsked reads the number a question names', () => {
+  deepEq(p.yearsAsked('Do you have a minimum of 3 years experience?'), { n: 3, op: 'gte' });
+  deepEq(p.yearsAsked('5+ years of Python'), { n: 5, op: 'gte' });
+  deepEq(p.yearsAsked('More than 3 years in a similar role?'), { n: 3, op: 'gt' });
+  deepEq(p.yearsAsked('Fewer than 2 yrs of experience'), { n: 2, op: 'lt' });
+  deepEq(p.yearsAsked('Up to 4 years of experience'), { n: 4, op: 'lte' });
+  eq(p.yearsAsked('Do you have relevant experience?'), null);
+  eq(p.yearsAsked('Experience with 3 cloud providers?'), null, 'a number that is not years');
 });
 
 await run('plan.js');

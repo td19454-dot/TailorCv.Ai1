@@ -127,6 +127,227 @@ async function fetchJob(urls) {
   return {};
 }
 
+// ── Tailored resumes, for applying ──────────────────────────────────────────
+//
+// The panel's "Apply with tailored resume" switch. A resume tailored for a job
+// is kept here with what identifies that job, and the autofill uploads it on
+// that job's application — never on another job's: a resume written for the
+// wrong posting is worse than the base one. Kept in local storage (a tailor on
+// Monday still counts on Tuesday), the newest few only, and wiped on logout and
+// login, since it is one person's resume.
+const TAILORED_KEY = 'tcv_tailored';
+const TAILORED_MAX = 6;
+const TAILORED_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+// A tailor that failed (no credits left, an error) is not retried for this long:
+// each page of a multi-page application would otherwise try, and pay, again.
+const TAILOR_FAIL_TTL_MS = 10 * 60 * 1000;
+// How long an upload waits for a tailor still running before it takes the base resume.
+const TAILOR_WAIT_MS = 150 * 1000;
+// The last tailor started by Start Application. The agent's fills on the
+// company's site use it even where that site names the job differently.
+const TAILOR_HANDOFF_TTL_MS = 30 * 60 * 1000;
+
+const tailorRuns = new Map();   // id -> { meta, promise, result, at }
+const failedTailors = [];       // { meta, code, error, at }
+let tailorHandoff = null;       // { id, at }
+
+/** A fingerprint of a job description: the same text, however it was spaced. */
+function jdHash(jd) {
+  const s = String(jd || '').slice(0, 20000).replace(/\s+/g, ' ').trim().toLowerCase();
+  if (s.length < 200) return '';
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193); }
+  return `${(h >>> 0).toString(36)}:${s.length}`;
+}
+
+function companyCore(c) {
+  return String(c || '').toLowerCase().replace(/[^a-z0-9 ]/g, ' ')
+    .replace(/\b(inc|llc|llp|ltd|limited|pvt|private|corp|corporation|co|company|plc|gmbh|ag|sa|group|careers|jobs)\b/g, ' ')
+    .replace(/\s+/g, ' ').trim();
+}
+
+/** "Interactive Brokers" and "Interactive Brokers LLC"; "Emkay Global" and "Emkay Global Financial Services Ltd". */
+function sameCompany(a, b) {
+  const x = companyCore(a), y = companyCore(b);
+  if (x.length < 2 || y.length < 2) return false;
+  return x === y || x.startsWith(`${y} `) || y.startsWith(`${x} `);
+}
+
+function tailoredMeta(job) {
+  return {
+    jdHash: jdHash(job && job.jd_string),
+    keys: keysFor([].concat((job && job.urls) || [], (job && job.url) || []).filter(Boolean)).map(k => k.key),
+    role: String((job && job.role) || ''),
+    company: String((job && job.company) || ''),
+  };
+}
+
+/** The same job: the same description, the same posting id, or the same title at the same company. */
+function sameTailoredJob(a, b) {
+  if (!a || !b) return false;
+  if (a.jdHash && a.jdHash === b.jdHash) return true;
+  if ((a.keys || []).some(k => (b.keys || []).includes(k))) return true;
+  const J = self.TCVJobSource;
+  return !!(J && J.sameRole(a.role, b.role) && sameCompany(a.company, b.company));
+}
+
+/** The file name a recruiter sees: "Shubham_Sarkar_Resume.pdf", not "tailored_resume.pdf". */
+function resumeFilename(data) {
+  const name = String(((data && data.resume_data) || {}).name || '')
+    .replace(/[^A-Za-z0-9 .'-]/g, ' ').trim().split(/\s+/).filter(Boolean).slice(0, 4).join('_');
+  return name ? `${name}_Resume.pdf` : 'Resume.pdf';
+}
+
+async function readTailored() {
+  const stored = await chrome.storage.local.get(TAILORED_KEY);
+  const now = Date.now();
+  return (stored[TAILORED_KEY] || []).filter(e => e && e.base64 && now - e.at < TAILORED_TTL_MS);
+}
+
+/** Keep one, newest first. A new tailor for the same job replaces the old one. */
+async function saveTailored(entry) {
+  const list = (await readTailored()).filter(e => e.id !== entry.id && !sameTailoredJob(e.meta, entry.meta));
+  list.unshift(entry);
+  await chrome.storage.local.set({ [TAILORED_KEY]: list.slice(0, TAILORED_MAX) });
+}
+
+/** "Add skills" re-renders a tailored resume: the one kept is the final one. */
+async function updateTailoredPdf(id, base64) {
+  if (!id || !base64) return;
+  const list = await readTailored();
+  const hit = list.find(e => e.id === String(id));
+  if (!hit) return;
+  hit.base64 = base64;
+  hit.at = Date.now();
+  await chrome.storage.local.set({ [TAILORED_KEY]: list });
+}
+
+async function forgetTailored() {
+  tailorRuns.clear();
+  failedTailors.length = 0;
+  tailorHandoff = null;
+  await chrome.storage.local.remove(TAILORED_KEY);
+}
+
+/** Kept from a tailor response, for the job it was tailored for. */
+async function keepTailored(job, data, fallbackId) {
+  if (!data || !data.pdf_base64) return null;
+  const entry = {
+    id: String(data.saved_resume_id || fallbackId || `t${Date.now().toString(36)}`),
+    meta: tailoredMeta(job),
+    base64: data.pdf_base64,
+    filename: resumeFilename(data),
+    at: Date.now(),
+  };
+  await saveTailored(entry);
+  return entry;
+}
+
+/**
+ * The tailored resume for one of these jobs (the page's own, the posting it
+ * came from): { id, ready } or { id, pending }, { failed, code } after a tailor
+ * that failed, or null. `agent`: the agent's run may use the tailor its Start
+ * Application began, even where the company's site words the job differently.
+ */
+async function findTailored(jobs, agent) {
+  const metas = (jobs || []).filter(Boolean).map(tailoredMeta);
+  const now = Date.now();
+  if (agent && tailorHandoff && now - tailorHandoff.at < TAILOR_HANDOFF_TTL_MS) {
+    const run = tailorRuns.get(tailorHandoff.id);
+    if (run && !run.result) return { id: tailorHandoff.id, pending: true };
+    if (run && run.result && run.result.ready) return run.result;
+    const kept = (await readTailored()).find(e => e.id === tailorHandoff.id);
+    if (kept) return { id: kept.id, ready: true, filename: kept.filename };
+  }
+  if (!metas.length) return null;
+  for (const [id, run] of tailorRuns) {
+    if (!run.result && metas.some(m => sameTailoredJob(run.meta, m))) return { id, pending: true };
+  }
+  for (const e of await readTailored()) {
+    if (metas.some(m => sameTailoredJob(e.meta, m))) return { id: e.id, ready: true, filename: e.filename };
+  }
+  const failed = failedTailors.find(f => now - f.at < TAILOR_FAIL_TTL_MS && metas.some(m => sameTailoredJob(f.meta, m)));
+  return failed ? { failed: true, code: failed.code, error: failed.error } : null;
+}
+
+/**
+ * Tailor the resume for this job without downloading it, for an application.
+ * Returns at once with { id, pending }; the upload waits on it (waitTailored).
+ * One tailor per job: a run already going, or one kept, is returned instead.
+ */
+async function startTailorForApply(job, handoff) {
+  if (!job || !job.jd_string) return { failed: true, code: 'no_job', error: 'No job description to tailor against.' };
+  const found = await findTailored([job], false);
+  if (found && !found.failed) {
+    if (handoff) tailorHandoff = { id: found.id, at: Date.now() };
+    return found;
+  }
+  if (found && found.failed) return found;
+  const meta = tailoredMeta(job);
+  for (const [id, run] of tailorRuns) {     // started while the lookup above ran
+    if (!run.result && sameTailoredJob(run.meta, meta)) return { id, pending: true };
+  }
+  const now = Date.now();
+  for (const [id, run] of tailorRuns) if (now - run.at > 60 * 60 * 1000) tailorRuns.delete(id);
+  const id = `p${now.toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+  const run = { meta, at: now, result: null, promise: null };
+  run.promise = (async () => {
+    try {
+      const res = await fetch(`${BASE_URL}/api/extension/tailor-resume`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jd_string: job.jd_string, role: job.role || '', company: job.company || '',
+                               url: job.url || '' }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        const code = res.status === 401 ? 'not_logged_in'
+          : (res.status === 402 || data.error === 'upgrade_required') ? 'upgrade_required'
+            : res.status === 404 ? 'no_base_resume' : 'failed';
+        if (code === 'not_logged_in' || code === 'no_base_resume') await clearAuthCache();
+        throw Object.assign(new Error(detailText(data.detail, 'Could not tailor your resume.')), { code });
+      }
+      // A tailor that would ask which missing skills to add returns the resume
+      // without them, which is the one used: nothing waits on the pop-up.
+      const entry = await keepTailored(job, await res.json(), id);
+      if (!entry) throw Object.assign(new Error('The tailored resume came back empty.'), { code: 'failed' });
+      // Its own id from now on; the run's id still finds it.
+      run.result = { id: entry.id, ready: true, filename: entry.filename };
+      if (tailorHandoff && tailorHandoff.id === id) tailorHandoff = { id: entry.id, at: tailorHandoff.at };
+    } catch (e) {
+      const code = (e && e.code) || 'failed';
+      failedTailors.unshift({ meta, code, error: (e && e.message) || String(e), at: Date.now() });
+      failedTailors.length = Math.min(failedTailors.length, 10);
+      run.result = { failed: true, code, error: (e && e.message) || String(e) };
+      console.warn('[TailorCV] tailoring for the application failed —', run.result.error);
+    }
+    return run.result;
+  })();
+  tailorRuns.set(id, run);
+  if (handoff) tailorHandoff = { id, at: now };
+  return { id, pending: true };
+}
+
+/** The finished tailor { id, ready } — or { failed } once it fails or takes too long. */
+async function waitTailored(id) {
+  const run = tailorRuns.get(String(id || ''));
+  if (!run) {
+    const kept = (await readTailored()).find(e => e.id === String(id || ''));
+    return kept ? { id: kept.id, ready: true, filename: kept.filename } : { failed: true, code: 'gone' };
+  }
+  if (run.result) return run.result;
+  let timer;
+  const timeout = new Promise(resolve => {
+    timer = setTimeout(() => resolve({ failed: true, code: 'timeout', error: 'Tailoring took too long.' }), TAILOR_WAIT_MS);
+  });
+  try {
+    return await Promise.race([run.promise, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // The job's country, from a Workday posting's own data: its URL may name only
 // a city (/job/Bangalore/…). { country } when the posting was read, '' if it
 // doesn't settle it; null when it couldn't be read.
@@ -344,6 +565,11 @@ chrome.runtime.onMessageExternal.addListener((msg, sender, sendResponse) => {
     // guaranteed a fresh fetch instead of racing a cache write that hasn't
     // landed yet.
     await clearAuthCache();
+    // A login may be someone else's; a new base resume makes the tailored
+    // copies of the old one out of date.
+    if (msg.type === 'tailorcv-login-success' || msg.type === 'tailorcv-base-resume-updated') {
+      await forgetTailored();
+    }
     const tabs = await chrome.tabs.query({});
     for (const tab of tabs) {
       if (tab.id) {
@@ -425,6 +651,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           // stale "logged in" cache in *other* open tabs is the main new risk
           // this caching layer introduces.
           await clearAuthCache();
+          await forgetTailored();   // one person's resumes, not the next person's
           const csrfToken = await getCsrfToken();
           await fetch(`${BASE_URL}/logout`, {
             method: 'POST',
@@ -561,6 +788,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           // changed" diff and the skill lists can travel alongside the PDF —
           // a response header cannot carry bullet-level before/after text.
           const data = await res.json();
+          // Kept for this job's application ("Apply with tailored resume"). If
+          // the skills pop-up adds skills, ADD_SKILLS swaps in the final PDF.
+          try {
+            const p = msg.payload || {};
+            await keepTailored({ jd_string: p.jd_string, role: p.role, company: p.company, url: p.url }, data);
+          } catch (e) {
+            console.warn('[TailorCV] could not keep the tailored resume for applying —', e && e.message);
+          }
           const afterScore = typeof data.skill_match_after === 'number' ? data.skill_match_after : null;
           // Skills this job asked for that the resume shows no evidence of. The
           // website shows these so the candidate can tick the ones they really
@@ -606,6 +841,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }
           // The profile carries auto_add_skills for the account-menu switch.
           if (msg.payload && msg.payload.enable_auto) await clearAuthCache();
+          await updateTailoredPdf(msg.payload && msg.payload.saved_resume_id, data.pdf_base64).catch(() => {});
           await downloadPdfBase64(data.pdf_base64, data.filename);
           sendResponse({ data: { success: true, added: data.added || [],
                                  preview: data.html ? { html: data.html, resumeData: data.resume_data || {} } : null } });
@@ -748,9 +984,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         // download helper above works around), and a URL minted here would not
         // be fetchable from a content script anyway.
         const doc = msg.doc === 'cover_letter' ? 'cover_letter' : 'resume';
+        // The resume tailored for this job, when the panel's switch asked for
+        // it. Waited for while it is still being tailored; if that fails, the
+        // base resume goes up instead and `fallback` says why.
+        let fallback = '';
+        if (doc === 'resume' && msg.resumeId) {
+          const done = await waitTailored(msg.resumeId);
+          const kept = done && done.ready ? (await readTailored()).find(e => e.id === done.id) : null;
+          if (kept) {
+            sendResponse({ data: { base64: kept.base64, filename: kept.filename, mime: 'application/pdf', tailored: true } });
+            return;
+          }
+          fallback = (done && done.code) || 'gone';
+        }
+        const sendBase = (payload) => sendResponse({ data: fallback ? Object.assign({}, payload, { fallback }) : payload });
         const cached = await readResumeFile(doc);
         if (cached) {
-          sendResponse({ data: cached });
+          sendBase(cached);
           return;
         }
         const res = await fetch(`${BASE_URL}/api/extension/base-resume/file?doc=${doc}`, {
@@ -767,7 +1017,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           mime: res.headers.get('content-type') || 'application/pdf',
         };
         await writeResumeFile(doc, payload);
-        sendResponse({ data: payload });
+        sendBase(payload);
 
       } else if (msg.type === 'AF_STATE_GET') {
         // Keyed on the sender's own tab id, which comes from Chrome and not from
@@ -801,6 +1051,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
       } else if (msg.type === 'JOB_FETCH') {
         sendResponse({ data: await fetchJob(msg.urls) });
+
+      } else if (msg.type === 'TAILORED_FIND') {
+        sendResponse({ data: await findTailored(msg.jobs, !!msg.agent) });
+
+      } else if (msg.type === 'TAILOR_FOR_APPLY') {
+        sendResponse({ data: await startTailorForApply(msg.job, !!msg.handoff) });
 
       } else if (msg.type === 'JOB_COUNTRY') {
         sendResponse({ data: await fetchJobCountry(msg.url) });

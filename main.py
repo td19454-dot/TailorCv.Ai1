@@ -786,6 +786,8 @@ def _ensure_apply_profile_columns() -> None:
         to_add.append("ADD COLUMN education_history TEXT")
     if "projects" not in cols:
         to_add.append("ADD COLUMN projects TEXT")
+    if "current_salary" not in cols:
+        to_add.append("ADD COLUMN current_salary VARCHAR(60)")
     if to_add:
         with engine.begin() as conn:
             for clause in to_add:

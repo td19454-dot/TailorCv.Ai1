@@ -253,7 +253,9 @@ async def autofill_plan(request: Request, payload: AutofillPlanRequest):
             f.neverFill = bool(is_never_fill(f.label))
 
         # Auto-apply's second pass on a page already planned (and charged): the
-        # required fields still empty, answered rather than skipped. Not charged
+        # required fields still empty, answered rather than skipped, and any
+        # answer that would not go into the form (optional ones may stay blank,
+        # see _FORCED_ANSWER_PROMPT). Not charged
         # again; bounded by _force_targets.
         if payload.force:
             return await _forced_plan(db, user, prof, fields, payload)
@@ -373,9 +375,12 @@ async def _forced_plan(db, user, prof, fields, payload) -> dict:
     }
 
 
-_FORCED_ANSWER_PROMPT = """You are completing the REQUIRED questions left on one page of a job application, on
-behalf of the candidate. The form will not move on until each has an answer, so answer every
-index below — do not skip any.
+_FORCED_ANSWER_PROMPT = """You are completing the questions left unanswered on one page of a job application, on
+behalf of the candidate. Each is marked (required) or (optional).
+- (required): the form will not move on until it has an answer, so answer every one — do not
+  skip any.
+- (optional): answer only when the resume or CANDIDATE_DATA clearly gives the answer; otherwise
+  leave its index out. A blank optional field is better than a guess.
 
 THE JOB: {job}
 
@@ -385,11 +390,20 @@ CANDIDATE_DATA (the candidate's own profile answers):
 THE CANDIDATE'S RESUME:
 {resume}
 
-REQUIRED FIELDS (index: question):
+FIELDS (index: question):
 {fields_block}
 
 Rules:
 - A field with [OPTIONS ...] must get exactly one listed option, copied verbatim.
+- A field with [SEARCH BOX ...] is a list that only shows entries once something is typed; the
+  searches already tried and what each listed are given. Answer with one entry those searches
+  listed, copied verbatim, only when it IS the candidate's own; otherwise with ONE short search
+  term that is another name for the candidate's own entry: a short form, an older name, or its
+  distinctive word ("Jadavpur" for Jadavpur University, "IIT Delhi" for Indian Institute of
+  Technology Delhi, "CSE" for Computer Science and Engineering), or "Other" for a school or
+  subject the list does not have. Never a generic word ("University", "College", "Institute",
+  "School", "Engineering", "Science"), a city, or another institution's name: the search term
+  is typed into the box, and only a listed entry that is the candidate's own is chosen.
 - Experience or skill questions ("Do you have experience with SQL?", "Years of experience with
   Python?") follow the resume: Yes / an estimate from the resume's dates when it shows it, No / 0
   when it does not.
@@ -414,7 +428,7 @@ async def _forced_answers(bank: dict, resume_text: str, fields, payload) -> dict
         job=job,
         candidate_json=json.dumps(candidate, ensure_ascii=False, indent=1),
         resume=(resume_text or "(none on file)")[:6000],
-        fields_block=_fields_block(fields),
+        fields_block=_forced_fields_block(fields),
     )
     raw = await get_resume_response(prompt)
     parsed = json.loads(raw)
@@ -601,6 +615,27 @@ def _fields_block(fields) -> str:
         if options:
             line += ("  [OPTIONS — pick exactly one of these: "
                      + " | ".join(str(o) for o in options) + "]")
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _forced_fields_block(fields) -> str:
+    """The forced pass's field list: _fields_block's lines, each marked required
+    or optional, and a type-to-search list with the searches already tried.
+
+    Separate from _fields_block so the first call's prompt is unchanged. The
+    extension now sends this pass any answer that would not go into the form,
+    optional ones included, and those may be left unanswered."""
+    lines = []
+    for f in fields:
+        line = f"{f.i}: {f.label} ({'required' if f.required else 'optional'})"
+        options = list(f.options or [])[:MAX_OPTIONS_PER_FIELD]
+        searched = [str(s) for s in (getattr(f, "searched", None) or []) if str(s).strip()]
+        if options:
+            line += ("  [OPTIONS — pick exactly one of these: "
+                     + " | ".join(str(o) for o in options) + "]")
+        elif searched:
+            line += "  [SEARCH BOX — searches tried: " + " ; ".join(searched) + "]"
         lines.append(line)
     return "\n".join(lines)
 

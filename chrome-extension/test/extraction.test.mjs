@@ -17,7 +17,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import { JSDOM } from 'jsdom';
-import { test, run, ok, notOk, eq } from './harness.mjs';
+import { test, run, ok, notOk, eq, deepEq } from './harness.mjs';
 import { polyfillFileApis } from './dom.mjs';
 import * as fixtures from './fixtures.mjs';
 
@@ -78,6 +78,10 @@ function loadPage(html, url, withAutofill, opts) {
       case 'AF_PLAN': return { data: options.plan ? options.plan(msg.payload) : null };
       // The agent run the worker holds for this tab, when a test supplies one.
       case 'AGENT_STATUS': return { data: options.agentStatus ? options.agentStatus() : null };
+      // The worker's reply to the page's agent events, when a test plays the worker.
+      case 'AGENT_EVENT': return { data: options.agentEvent ? options.agentEvent(msg) : null };
+      // The worker's reply to the agent's Stop.
+      case 'AGENT_STOP': return { data: options.agentStop ? options.agentStop() : null };
       default: return { data: null };
     }
   };
@@ -89,6 +93,11 @@ function loadPage(html, url, withAutofill, opts) {
         // A login check that has to go to the network (no cached answer).
         if (msg.type === 'GET_PROFILE' && options.profileDelayMs) {
           setTimeout(() => cb(reply(msg)), options.profileDelayMs);
+          return;
+        }
+        // The AI's answers taking a while, as they do.
+        if (msg.type === 'AF_PLAN' && options.planDelayMs) {
+          setTimeout(() => cb(reply(msg)), options.planDelayMs);
           return;
         }
         cb(reply(msg));
@@ -574,6 +583,61 @@ test('Auto-apply: fills every step, clicks Save and Continue, stops at Review wi
   ok(await waitForText(page, /Ready to submit/, 60000), 'it stops on the Review page');
   eq(app.log.next, 2, 'Save and Continue pressed once per step before Review');
   eq(app.log.submit, 0, 'Submit is NEVER pressed');
+});
+
+// The agent driving Workday's own loop: each page's answers go to the worker
+// before Save and Continue, and the finished screen lists them all — the page
+// on screen is gone by then, so they are the only record of what went in.
+test('agent on Workday: the finished screen lists every page\'s answers, folded, newest first', async () => {
+  const kept = [];
+  let done = false;
+  const view = () => ({ status: done ? 'done' : 'filling', message: 'Reached the review page.', blockers: [],
+    pauseSource: done ? 'fill' : '', job: { role: 'Senior Associate', company: 'PwC' },
+    steps: [{ kind: 'start', label: 'Started' }, { kind: 'filled', label: 'Filled this page' }], stepCount: 2,
+    pages: done ? kept.slice() : [] });
+  const page = autoApplyPage({ agentEvent: (msg) => {
+    if (msg.kind === 'page_answers' && msg.page.rows.length) {
+      const at = kept.findIndex(p => p.key === msg.page.key);
+      if (at >= 0) kept[at] = msg.page; else kept.push(msg.page);
+    }
+    if (msg.kind === 'final') done = true;
+    return view();
+  } });
+  const app = mountSteps(page);
+  ok(await waitForText(page, /Auto-apply all pages/, 15000), 'the Workday form is recognised');
+  page.push({ type: 'AGENT_FILL' });
+  ok(await waitForText(page, /Ready to submit/, 60000), 'it reaches Review');
+  eq(app.log.submit, 0, 'Submit is NEVER pressed');
+  deepEq(kept.map(p => p.title), ['My Information', 'Application Questions'], 'each page, named by its step');
+  ok(kept.every(p => p.rows.some(r => r.label.startsWith('Email Address') && r.value === 'ada@example.com')), 'with what went in');
+  const folds = Array.from(page.document.querySelectorAll('.tcv-af-page-fold'));
+  deepEq(folds.map(f => f.querySelector('summary').textContent.replace(/\s+/g, ' ').trim()),
+    ['Page 2 — Application Questions · 1 filled', 'Page 1 — My Information · 1 filled']);
+  ok(/ada@example\.com/.test(folds[1].textContent));
+  ok(page.document.querySelector('.tcv-agent-job'), 'the job under the tick');
+  ok(page.document.querySelector('.tcv-agent-steps-fold'), 'the steps, folded');
+});
+
+// The agent on Workday: its Stop ends the run at once — no Save and Continue
+// after it — and shows the agent's Stopped card, as on any other site.
+test('agent on Workday: Stop ends the run at once, and Save and Continue is never pressed after it', async () => {
+  let status = 'filling';
+  const view = () => ({ status, message: status === 'stopped' ? 'Stopped. Carry on by hand, or start the agent again.' : '',
+    blockers: [], pauseSource: '', steps: [{ kind: 'start', label: 'Started' }], stepCount: 1, pages: [] });
+  const page = autoApplyPage({ agentEvent: () => view(), agentStop: () => { status = 'stopped'; return view(); } });
+  const app = mountSteps(page);
+  ok(await waitForText(page, /Auto-apply all pages/, 15000), 'the Workday form is recognised');
+  page.push({ type: 'AGENT_FILL' });
+  ok(await waitForText(page, /AI is applying · page 1/, 5000), 'the fill draws its progress');
+  const stop = page.document.getElementById('tcvAfAutoStop');
+  ok(stop, 'with a Stop button');
+  eq(stop.textContent.trim(), 'Stop');
+  stop.click();
+  ok(await waitForText(page, /Stopped/, 5000), 'the Stopped card');
+  await new Promise(r => setTimeout(r, 1500));
+  eq(app.log.next, 0, 'Save and Continue is not pressed after Stop');
+  eq(app.log.submit, 0);
+  ok(page.sent.some(m => m.type === 'AGENT_STOP'));
 });
 
 // The next `misses` looks for a form find none: a page just changed (Barclays, Nov 2026).
@@ -1110,6 +1174,185 @@ test('a frame form that appears after the panel drew is picked up', async () => 
   ok(await waitForText(page, /Autofill this application/, 5000), 'redrawn with Autofill');
 });
 
+// The agent filling an embedded form (Databricks' Greenhouse, Dec 2026). The
+// frame's decisions come back as copies with no element, so the top frame could
+// not see an empty required question: the agent said "Filled this page" and
+// moved on. The frame now makes the resume pass itself and sends its blockers.
+async function agentFrameFill(blockers) {
+  const applies = [];
+  const page = loadPage(JSON_LD_PAGE, 'https://careers.airbnb.com/positions/8123037/', true, {
+    frames: [GREENHOUSE_FRAME],
+    frameSend: (payload) => {
+      if (payload.type !== 'AF_FRAME_APPLY') return { data: null };
+      applies.push(payload);
+      return { data: {
+        counts: { fill: 9, ask: blockers.length },
+        decisions: [
+          { index: 0, label: 'First Name', action: 'fill', outcome: 'ok' },
+          { index: 1, label: 'Do you have more than 3+ years of experience?*', action: 'ask' },
+        ],
+        blockers,
+      } };
+    },
+  });
+  ok(await waitForText(page, /Autofill this application/, 10000), 'the frame form is found');
+  page.push({ type: 'AGENT_FILL', formId: 'frame' });
+  const deadline = Date.now() + 5000;
+  let evt = null;
+  while (!evt && Date.now() < deadline) {
+    evt = page.sent.find(m => m.type === 'AGENT_EVENT' && (m.kind === 'paused' || m.kind === 'fill_done'));
+    if (!evt) await new Promise(r => setTimeout(r, 20));
+  }
+  return { evt, applies, page };
+}
+
+test('agent, embedded form: the frame makes the resume pass and its empty required question pauses the run', async () => {
+  const { evt, applies } = await agentFrameFill([
+    { label: 'Do you have more than 3+ years of experience?*', reason: 'needs an answer', index: 1 },
+  ]);
+  eq(applies.length, 1);
+  eq(applies[0].ctx.resumePass, true, 'the pass runs where the form is');
+  eq(applies[0].ctx.agentRun, true);
+  ok(evt, 'the agent heard back');
+  eq(evt.kind, 'paused', `not "filled": ${JSON.stringify(evt)}`);
+  deepEq(evt.blockers, ['Do you have more than 3+ years of experience?*']);
+});
+
+test('agent, embedded form: nothing left empty is a fill, as before', async () => {
+  const { evt } = await agentFrameFill([]);
+  ok(evt, 'the agent heard back');
+  eq(evt.kind, 'fill_done', JSON.stringify(evt));
+  eq(evt.filled, 9);
+});
+
+test('agent, embedded form: its answers go to the worker before the fill is reported, and "done" shows them in full', async () => {
+  const { evt, page } = await agentFrameFill([]);
+  eq(evt.kind, 'fill_done');
+  const events = page.sent.filter(m => m.type === 'AGENT_EVENT').map(m => m.kind);
+  ok(events.indexOf('page_answers') >= 0 && events.indexOf('page_answers') < events.indexOf('fill_done'), events.join(' '));
+  const sentPage = page.sent.find(m => m.kind === 'page_answers').page;
+  deepEq(sentPage.rows.map(r => r.label), ['First Name', 'Do you have more than 3+ years of experience?*']);
+  // An earlier page (the careers site's own profile step) and this one, as the worker keeps them.
+  page.push({ type: 'AGENT_RENDER', run: { status: 'done', message: 'Reached the review page.', blockers: [],
+    job: { role: 'Software Engineer', company: 'Airbnb' }, stepCount: 3,
+    steps: [{ kind: 'start', label: 'Started' }, { kind: 'done', label: 'Reached the review page' }],
+    pages: [{ key: 'https://careers.airbnb.com/profile#', title: 'Your profile', rows: [{ label: 'Phone', value: '+91 98765 43210', action: 'fill', source: 'profile' }] },
+            { key: sentPage.key, title: sentPage.title, rows: sentPage.rows }] } });
+  ok(await waitForText(page, /Ready to submit/, 5000));
+  const doc = page.document;
+  ok(/First Name/.test(doc.querySelector('#tcvAfBody').textContent), 'this page in full, as the Autofill tab shows it');
+  const folds = Array.from(doc.querySelectorAll('.tcv-af-page-fold'));
+  eq(folds.length, 1, 'only the earlier page is folded: this one is shown in full above');
+  ok(/Page 1 — Your profile/.test(folds[0].querySelector('summary').textContent));
+});
+
+// Wipro's SuccessFactors (Dec 2026): the agent paused on the account step for
+// the password; the user typed it and pressed the form's own Next, and the step
+// swapped in the same document. The panel drew the plain "Page 2 — Autofill
+// this page" card and the paused run was lost from view. Its Continue now leads.
+// (Step 1 here pauses on a required question with no answer: the same pause.)
+const SIGNUP_STEP = `
+  <label for="s1">Email *</label><input id="s1" name="email" type="email" required>
+  <label for="s2">Employee referral code *</label><input id="s2" name="referral_code" required>
+  <label for="s3">Full Name *</label><input id="s3" name="full_name" required>
+  <button type="button" id="next">Next</button>`;
+const DETAILS_STEP = `
+  <label for="d1">First Name *</label><input id="d1" name="first_name" required>
+  <label for="d2">Last Name *</label><input id="d2" name="last_name" required>
+  <label for="d3">City</label><input id="d3" name="city">
+  <label for="d4">Phone</label><input id="d4" name="phone" type="tel">
+  <button type="button" id="next">Next</button>`;
+
+async function pausedAgentNextStep() {
+  let status = 'filling';
+  const view = () => ({ status, message: 'Fill these in — here or on the page — then continue.',
+    blockers: [], pauseSource: status === 'paused' ? 'fill' : '', steps: [], stepCount: 1, pages: [] });
+  const html = JSON_LD_PAGE.replace('</body>',
+    `<form id="careerform" class="apply-form">${SIGNUP_STEP}</form></body>`);
+  const page = loadPage(html, 'https://careers.wipro.test/careers/apply?jobId=3172', true, {
+    agentEvent: (msg) => { if (msg.kind === 'paused') status = 'paused'; return view(); },
+  });
+  ok(await waitForText(page, /Autofill this application/, 10000), 'step 1 is found');
+  page.push({ type: 'AGENT_FILL' });
+  const deadline = Date.now() + 8000;
+  while (!page.sent.some(m => m.type === 'AGENT_EVENT' && m.kind === 'paused') && Date.now() < deadline) {
+    await new Promise(r => setTimeout(r, 20));
+  }
+  ok(page.sent.some(m => m.type === 'AGENT_EVENT' && m.kind === 'paused'), 'the unanswered required question pauses the run');
+  // The user answered it and pressed the form's Next: step 2, same document.
+  page.document.getElementById('careerform').innerHTML = DETAILS_STEP;
+  return page;
+}
+
+test('agent paused on a step: the form\'s next step offers "Continue with agent" first', async () => {
+  const page = await pausedAgentNextStep();
+  ok(await waitForText(page, /Continue with agent/, 8000), 'Continue with agent on the next step');
+  const doc = page.document;
+  const buttons = Array.from(doc.querySelectorAll('.tcv-af-panel > .tcv-btn')).map(b => b.id);
+  eq(buttons[0], 'tcvAfAgentContinueBtn', `Continue leads: ${buttons.join(' ')}`);
+  ok(buttons.includes('tcvAfFillBtn'), 'Autofill this page is still offered, below');
+  ok(!doc.getElementById('tcvAfAgentBtn'), 'no second "Apply with agent" while a run is paused');
+  ok(doc.getElementById('tcvAfFillBtn').classList.contains('tcv-btn-outline-accent'), 'Autofill drops to a secondary button');
+  doc.getElementById('tcvAfAgentContinueBtn').click();
+  await new Promise(r => setTimeout(r, 50));
+  ok(page.sent.some(m => m.type === 'AGENT_CONTINUE'), 'pressing it continues the run, which reads this page');
+});
+
+test('no paused run: the next step\'s card is as before, Autofill first', async () => {
+  const page = loadPage(JSON_LD_PAGE.replace('</body>',
+    `<form id="careerform" class="apply-form">${SIGNUP_STEP}</form></body>`),
+    'https://careers.wipro.test/careers/apply?jobId=3172', true);
+  ok(await waitForText(page, /Autofill this application/, 10000));
+  ok(!page.document.getElementById('tcvAfAgentContinueBtn'));
+  const fill = page.document.getElementById('tcvAfFillBtn');
+  eq(fill.parentElement.querySelector('.tcv-btn').id, 'tcvAfFillBtn', 'Autofill leads');
+  ok(fill.classList.contains('tcv-btn-cta'));
+});
+
+// The agent's fill drew Autofill's "AI is scanning this page" screen, which had
+// no Stop on any site but Workday / Oracle: nothing to press for the whole fill,
+// AI wait included (Dec 2026). Its Stop ends the fill at the next stage.
+test('agent fill: Stop on the scanning screen ends the run at once, and the AI\'s answers are not written', async () => {
+  let status = 'filling';
+  const view = () => ({ status, message: status === 'stopped' ? 'Stopped. Carry on by hand, or start the agent again.' : '',
+    blockers: [], pauseSource: '', steps: [{ kind: 'start', label: 'Started' }], stepCount: 1, pages: [] });
+  const html = JSON_LD_PAGE.replace('</body>', `<form id="careerform" class="apply-form">
+    <label for="q1">Email *</label><input id="q1" name="email" type="email" required>
+    <label for="q2">Full Name *</label><input id="q2" name="full_name" required>
+    <label for="q3">Why do you want to join us? *</label><textarea id="q3" name="why" required></textarea>
+  </form></body>`);
+  const page = loadPage(html, 'https://careers.acme.test/apply?jobId=42', true, {
+    planDelayMs: 1500,
+    plan: (payload) => {
+      const f = (payload.fields || []).find(x => /join us/i.test(x.label));
+      return { answers: f ? { [f.i]: { value: 'Because of the mission.', source: 'ai', confidence: 0.9 } } : {} };
+    },
+    agentEvent: () => view(),
+    agentStop: () => { status = 'stopped'; return view(); },
+  });
+  ok(await waitForText(page, /Autofill this application/, 10000), 'the form is found');
+  page.push({ type: 'AGENT_FILL' });
+  ok(await waitForText(page, /AI is scanning this page/, 5000), 'the fill draws its scanning screen');
+  const doc = page.document;
+  const stop = doc.getElementById('tcvAfAutoStop');
+  ok(stop, 'with a Stop button');
+  eq(stop.textContent.trim(), 'Stop', 'that stops at once, not "after this page"');
+  // Pressed while the AI is still answering the motivation question.
+  const askedAt = Date.now();
+  while (!page.sent.some(m => m.type === 'AF_PLAN') && Date.now() - askedAt < 5000) {
+    await new Promise(r => setTimeout(r, 20));
+  }
+  stop.click();
+  ok(page.sent.some(m => m.type === 'AGENT_STOP'), 'the worker is told');
+  ok(await waitForText(page, /Stopped/, 3000), 'the panel shows the Stopped card');
+  ok(!doc.getElementById('tcvAfAutoStop'), 'the scanning screen is gone');
+  await new Promise(r => setTimeout(r, 2500));          // the AI's answer arrives
+  eq(doc.getElementById('q3').value, '', 'the AI\'s answer is not written after Stop');
+  ok(!page.sent.some(m => m.type === 'AGENT_EVENT' && (m.kind === 'fill_done' || m.kind === 'paused')),
+     'and the stopped fill reports nothing that would move the run on');
+  ok(/Stopped/.test(doc.getElementById('tailorcv-sidebar').textContent), 'still on the Stopped card');
+});
+
 // A fill inside a frame whose reply came back as this error (background.js).
 async function frameFillStatus(error) {
   const page = loadPage(JSON_LD_PAGE, 'https://careers.airbnb.com/positions/8123037/', true, {
@@ -1309,9 +1552,9 @@ test('the rest of a job title is never taken for the company', async () => {
     .replace('<meta property="og:site_name" content="Airbnb Careers">', '')
     .replace('| Airbnb Careers', '| Careers');
   const page = loadPage(html, 'https://jobs.example.com/positions/1/', true);
-  ok(await waitForText(page, /Detected on this page|Read from/, 10000), 'the job view renders');
+  ok(await waitForText(page, /Start Application|Autofill this application/, 10000), 'the job view renders');
   const meta = page.document.querySelector('.tcv-job-meta');
-  notOk(/Payments ·/.test(meta ? meta.textContent : ''), `got "${meta && meta.textContent}"`);
+  notOk(/Payments/.test(meta ? meta.textContent : ''), `got "${meta && meta.textContent}"`);
 });
 
 test("LinkedIn's single-job title names the company when no link does", async () => {

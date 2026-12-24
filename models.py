@@ -633,6 +633,9 @@ class UserApplyProfile(Base):
     current_title = Column(String(120), nullable=True)
     notice_period = Column(String(60), nullable=True)
     expected_salary = Column(String(60), nullable=True)
+    # What the person earns now — "Current CTC" on Indian forms. Like expected
+    # salary, filled only from this answer, never guessed.
+    current_salary = Column(String(60), nullable=True)
     available_start_date = Column(String(60), nullable=True)
     how_did_you_hear = Column(String(120), nullable=True)
     why_this_role = Column(Text, nullable=True)

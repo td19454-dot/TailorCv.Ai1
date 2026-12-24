@@ -675,6 +675,8 @@ SECTIONS: list[tuple[str, str, list[Spec]]] = [
              placeholder="e.g. 01/09/2026", max_len=60),
         Spec("expectedSalary", "expected_salary", "Expected salary",
              help="Only ever filled from this answer — never guessed.", max_len=60),
+        Spec("currentSalary", "current_salary", "Current salary",
+             help="Only ever filled from this answer — never guessed.", max_len=60),
     ]),
     ("answers", "Common questions", [
         Spec("whyThisRole", "why_this_role", "Why do you want this role?", kind="textarea",
@@ -784,7 +786,7 @@ async def _effective(db, user, prof) -> dict:
                   or (", ".join(p.top_skills) if not (facts.get("skills") or []) else
                       ", ".join(str(s).strip() for s in facts["skills"] if str(s).strip())),
         "noticePeriod": p.notice_period, "availableStartDate": p.available_start_date,
-        "expectedSalary": p.expected_salary,
+        "expectedSalary": p.expected_salary, "currentSalary": p.current_salary,
         "whyThisRole": p.why_this_role,
         "projects": projects_from_facts(facts.get("projects")),
     }

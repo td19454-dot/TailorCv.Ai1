@@ -755,4 +755,41 @@ test('Workday "Self-Identification of …" sections read the stored answer they 
   }
 });
 
+// "Start date year" is Greenhouse's Education start year, not when the person
+// can start work (Databricks, Dec 2026).
+test('a WhatsApp number is the phone, and a phone asked "including country code" is no country-code box', () => {
+  for (const label of ["What's APP Number*Please list your what's app number", "What's APP Number*", 'WhatsApp Number',
+                       'Whatsapp mobile number', 'Phone*Please list your phone number including country code',
+                       'Phone number with country code']) {
+    eq((m.matchFieldKey(label) || {}).key, 'phone', label);
+  }
+  for (const label of ['Country code', 'Phone country code', 'Country Phone Code', 'Dialing code']) {
+    eq((m.matchFieldKey(label) || {}).key, 'phone_country_code', label);
+  }
+  // A WhatsApp opt-in or a Yes / No about it is no phone box.
+  notOk(m.matchFieldKey('Do you opt-in to receive WhatsApp messages?'));
+  notOk(m.matchFieldKey('Are you on WhatsApp?'));
+  // Checked after the write, and retried in the other shape, as a phone number.
+  ok(m.isPhoneNumberField({ label: 'Phone*Please list your phone number including country code' }));
+  ok(m.isPhoneNumberField({ label: "What's APP Number*", hints: { type: 'number' } }));
+  notOk(m.isPhoneNumberField({ label: 'Phone country code' }));
+  notOk(m.isPhoneNumberField({ label: 'Phone extension', hints: { type: 'tel' } }));
+});
+
+test('a year or month of a start date is no availability date', () => {
+  for (const l of ['Start date year*', 'Start date year', 'Start date month']) {
+    const e = m.matchFieldKey(l);
+    ok(!e || e.key !== 'available_start_date', `${l} -> ${e && e.key}`);
+  }
+  for (const l of ['Start date', 'Earliest start date', 'When can you start?']) {
+    eq((m.matchFieldKey(l) || {}).key, 'available_start_date', l);
+  }
+});
+
+test('formatDateForField gives a number or YYYY box the year alone', () => {
+  eq(m.formatDateForField('2027-01-01', { type: 'number' }), '2027');
+  eq(m.formatDateForField('Jun 2024', { placeholder: 'YYYY' }), '2024');
+  eq(m.formatDateForField('2024-06-15', { placeholder: 'MM/DD/YYYY' }), '06/15/2024');
+});
+
 await run('match.js');
