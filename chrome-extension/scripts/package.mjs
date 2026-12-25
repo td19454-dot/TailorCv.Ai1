@@ -11,7 +11,7 @@
 //
 // Run: npm run package   (after npm run build)
 
-import { copyFileSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync }
+import { copyFileSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync }
   from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, resolve } from 'node:path';
@@ -40,6 +40,10 @@ const SHIPPED = [
   'changes.html',
   'changes_page.js',
   'changes_modal.js',
+  // The one-time Allow window the agent opens (src/agent/access.js): opened by
+  // the worker, so nothing in the manifest names it.
+  'grant.html',
+  'grant.js',
   'icons/icon16.png',
   'icons/icon48.png',
   'icons/icon128.png',
@@ -110,6 +114,25 @@ for (const file of SHIPPED) {
   mkdirSync(dirname(dest), { recursive: true });
   copyFileSync(join(ROOT, file), dest);
 }
+
+// The store build asks for the job sites and nothing wider: the local dev
+// server's hosts are only for an unpacked dev build, and all-sites access is
+// optional (asked from grant.html), never granted at install.
+const DEV_HOST = /^https?:\/\/(localhost|127\.0\.0\.1)\//;
+const shippedManifest = JSON.parse(readFileSync(join(OUT, 'manifest.json'), 'utf8'));
+shippedManifest.host_permissions = (shippedManifest.host_permissions || []).filter(p => !DEV_HOST.test(p));
+for (const entry of shippedManifest.content_scripts || []) {
+  entry.matches = (entry.matches || []).filter(p => !DEV_HOST.test(p));
+}
+const tooWide = [...shippedManifest.host_permissions,
+  ...(shippedManifest.content_scripts || []).flatMap(e => e.matches)]
+  .filter(p => p === '<all_urls>' || /^\*:\/\/\*\/|^https?:\/\/\*\//.test(p));
+if (tooWide.length) {
+  console.error('The manifest grants every site at install:', tooWide);
+  console.error('Wider access belongs in optional_host_permissions (grant.html asks for it).');
+  process.exit(1);
+}
+writeFileSync(join(OUT, 'manifest.json'), `${JSON.stringify(shippedManifest, null, 2)}\n`);
 
 const total = SHIPPED.reduce((sum, f) => sum + statSync(join(OUT, f)).size, 0);
 console.log(`Packaged v${manifest.version}: ${SHIPPED.length} files, `

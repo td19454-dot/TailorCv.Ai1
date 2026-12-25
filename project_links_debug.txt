@@ -1,91 +1,91 @@
 === PROJECT NAMES FROM AI ===
-  'TailorCV.ai'
-  'Youtube Sentiment Analysis'
-  'Smart Product Pricing'
+  'TailorCV'
+  'Myntra E-commerce Website Clone'
+  'Customer Behaviour Analytics'
 
 === ANNOTATION MAP (pdf) ===
 {
- "TailorCV.ai": [
+ "TailorCV": [
   [
    "GitHub",
-   "https://github.com/SSarkar-1/TailorCV.ai"
+   "https://github.com/td19454-dot/TailorCv.Ai1"
   ],
   [
    "Link",
-   "https://tailorcv-ai.onrender.com"
+   "https://thetailorcv.com"
   ]
  ],
- "Youtube Sentiment Analysis": [
+ "Myntra E-commerce Website Clone": [
   [
    "GitHub",
-   "https://github.com/SSarkar-1/Youtube_Sentiment_Insights"
+   "https://github.com/td19454-dot/myntraaclone"
   ],
   [
    "Link",
-   "https://drive.google.com/file/d/1P2ZI1jYzdPIwj3SOjkqm_TiRF266W5X8/view?usp=sharing"
+   "https://myntraaclone.onrender.com"
   ]
  ],
- "Smart Product Pricing": [
+ "Customer Behaviour Analytics": [
   [
-   "Link",
-   "https://www.kaggle.com/code/shubhamsarkarss/multimodal-working"
+   "GitHub",
+   "https://github.com/td19454-dot/customer_behavior"
   ]
  ]
 }
 
 === TITLE POSITIONS FOUND IN PDF ===
-  page0 top=355.5  'TailorCV.ai'
-  page0 top=434.2  'Youtube Sentiment Analysis'
-  page0 top=524.9  'Smart Product Pricing'
+  page0 top=259.2  'TailorCV'
+  page0 top=385.8  'Myntra E-commerce Website Clone'
+  page0 top=449.1  'Customer Behaviour Analytics'
   NOT LOCATED: []
 
 === LINK POSITIONS AND DECISIONS ===
-  page0 top=  353.8 x0= 356.0 -> 'TailorCV.ai' (dist 0.7)  https://github.com/SSarkar-1/TailorCV.ai
-  page0 top=  380.0 x0= 194.4 -> 'TailorCV.ai' (dist 24.9)  https://tailorcv-ai.onrender.com
-  page0 top=  432.5 x0= 365.3 -> 'Youtube Sentiment Analysis' (dist 0.7)  https://github.com/SSarkar-1/Youtube_Sentiment_Insights
-  page0 top=  458.7 x0= 505.3 -> 'Youtube Sentiment Analysis' (dist 12.5)  https://drive.google.com/file/d/1P2ZI1jYzdPIwj3SOjkqm_TiRF266W5X8/view?usp=sharing
-  page0 top=  523.1 x0= 404.1 -> 'Smart Product Pricing' (dist 0.7)  https://www.kaggle.com/code/shubhamsarkarss/multimodal-working
+  page0 top=  269.3 x0= 219.9 -> 'TailorCV' (dist 0.3)  https://github.com/td19454-dot/TailorCv.Ai1
+  page0 top=  269.3 x0= 257.2 -> 'TailorCV' (dist 0.3)  https://thetailorcv.com
+  page0 top=  395.9 x0= 299.1 -> 'Myntra E-commerce Website Clone' (dist 0.3)  https://github.com/td19454-dot/myntraaclone
+  page0 top=  395.9 x0= 336.4 -> 'Myntra E-commerce Website Clone' (dist 0.3)  https://myntraaclone.onrender.com
+  page0 top=  459.2 x0= 293.1 -> 'Customer Behaviour Analytics' (dist 0.3)  https://github.com/td19454-dot/customer_behavior
 
 === TEXT MAP ===
 {}
 
 === EFFECTIVE MAP ===
 {
- "TailorCV.ai": [
+ "TailorCV": [
   [
    "GitHub",
-   "https://github.com/SSarkar-1/TailorCV.ai"
+   "https://github.com/td19454-dot/TailorCv.Ai1"
   ],
   [
    "Link",
-   "https://tailorcv-ai.onrender.com"
+   "https://thetailorcv.com"
   ]
  ],
- "Youtube Sentiment Analysis": [
+ "Myntra E-commerce Website Clone": [
   [
    "GitHub",
-   "https://github.com/SSarkar-1/Youtube_Sentiment_Insights"
+   "https://github.com/td19454-dot/myntraaclone"
   ],
   [
    "Link",
-   "https://drive.google.com/file/d/1P2ZI1jYzdPIwj3SOjkqm_TiRF266W5X8/view?usp=sharing"
+   "https://myntraaclone.onrender.com"
   ]
  ],
- "Smart Product Pricing": [
+ "Customer Behaviour Analytics": [
   [
-   "Link",
-   "https://www.kaggle.com/code/shubhamsarkarss/multimodal-working"
+   "GitHub",
+   "https://github.com/td19454-dot/customer_behavior"
   ]
  ]
 }
 
 === AFTER inject_links ===
-  'TailorCV.ai'
-     links=[{"label": "GitHub", "url": "https://github.com/SSarkar-1/TailorCV.ai"}, {"label": "Link", "url": "https://tailorcv-ai.onrender.com"}]
+  'TailorCV'
+     links=[{"label": "GitHub", "url": "https://github.com/td19454-dot/TailorCv.Ai1"}, {"label": "Link", "url": "https://thetailorcv.com"}]
      github_link='' url=''
-  'Youtube Sentiment Analysis'
-     links=[{"label": "GitHub", "url": "https://github.com/SSarkar-1/Youtube_Sentiment_Insights"}, {"label": "Link", "url": "https://drive.google.com/file/d/1P2ZI1jYzdPIwj3SOjkqm_TiRF266W5X8/view?usp=sharing"}]
+  'Myntra E-commerce Website Clone'
+     links=[{"label": "GitHub", "url": "https://github.com/td19454-dot/myntraaclone"}, {"label": "Link", "url": "https://myntraaclone.onrender.com"}]
      github_link='' url=''
-  'Smart Product Pricing'
-     links=[{"label": "Link", "url": "https://www.kaggle.com/code/shubhamsarkarss/multimodal-working"}]
+  'Customer Behaviour Analytics'
+     links=[{"label": "GitHub", "url": "https://github.com/td19454-dot/customer_behavior"}]
      github_link='' url=''

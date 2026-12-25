@@ -92,6 +92,7 @@ from extraction import process_resume
 import alerts
 import analytics
 import document_store
+import cover_letter_jobs
 import health_watch
 import skill_categories as skillcat
 from models import AtsLockedReport, BlogRating, GuestAtsScan, JobApplication, PasswordResetToken, PersonalityCard, Portfolio, ResumeOptimization, SavedResume, SignupVerificationCode, UsageRecord, User
@@ -8741,19 +8742,20 @@ async def set_extension_base_resume(request: Request):
     finally:
         db.close()
 
-    # A new resume gets a new master cover letter, written once here and attached
-    # to every application form from then on — never per application. Written
-    # before responding so the extension's next context fetch already sees it. A
-    # failure leaves the resume saved; the letter can be regenerated later.
-    cover_letter_ok = None
-    if has_upload:
-        try:
-            await _write_base_cover_letter(user_id)
-            cover_letter_ok = True
-        except Exception:
-            logger.exception("Base cover letter generation on resume upload failed")
-            cover_letter_ok = False
-    return JSONResponse({"success": True, "cover_letter": cover_letter_ok})
+    # A new resume gets a new master cover letter, written once and attached to
+    # every application form from then on — never per application. Written after
+    # the response, not before it: the letter takes ~30 s (an LLM call and a PDF)
+    # and the person was left watching "Uploading…" for a resume saved in a
+    # second. The profile page shows it being written (cover_letter_jobs) and
+    # picks it up when done. A failure leaves the resume saved; the letter can be
+    # written again from the Cover Letter card.
+    if not has_upload:
+        return JSONResponse({"success": True, "cover_letter": None})
+    cover_letter_jobs.start(user_id)
+    return JSONResponse(
+        {"success": True, "cover_letter": "writing"},
+        background=BackgroundTask(_write_base_cover_letter_in_background, user_id),
+    )
 
 
 @app.get("/api/extension/base-resume")
@@ -8828,10 +8830,15 @@ async def get_base_cover_letter(request: Request):
             raise HTTPException(status_code=401, detail="Not logged in")
         has_one = bool(user.base_cover_letter_path
                        and await document_store.ensure_file_async(user.base_cover_letter_path))
+        job = cover_letter_jobs.state(user_id)
         return JSONResponse({
             "has_base_cover_letter": has_one,
             "filename": user.base_cover_letter_filename if has_one else None,
             "generated_at": user.base_cover_letter_generated_at.isoformat() if (has_one and user.base_cover_letter_generated_at) else None,
+            # The letter a resume upload started, still being written / failed.
+            "writing": job == cover_letter_jobs.WRITING,
+            "failed": job == cover_letter_jobs.FAILED,
+            "error": cover_letter_jobs.message(user_id),
         })
     finally:
         db.close()
@@ -8851,6 +8858,7 @@ async def generate_base_cover_letter(request: Request):
     if not user_id:
         raise HTTPException(status_code=401, detail="Not logged in")
     filename = await _write_base_cover_letter(user_id)
+    cover_letter_jobs.finish(user_id)          # a failed background letter is replaced
     return JSONResponse({"success": True, "filename": filename})
 
 
@@ -8890,6 +8898,9 @@ async def upload_base_cover_letter(request: Request):
         db.commit()
     finally:
         db.close()
+    # Their own letter wins: one being written from the resume is thrown away
+    # when it lands (_write_base_cover_letter only_if_unchanged).
+    cover_letter_jobs.finish(user_id)
     if old_path and old_path != new_path:
         if os.path.exists(old_path):
             os.remove(old_path)
@@ -8897,10 +8908,39 @@ async def upload_base_cover_letter(request: Request):
     return JSONResponse({"success": True, "filename": upload.filename})
 
 
-async def _write_base_cover_letter(user_id: int) -> str:
+async def _write_base_cover_letter_in_background(user_id: int) -> None:
+    """The letter a resume upload starts, written after the upload has answered.
+    Records how it went in cover_letter_jobs for the profile page. Never raises:
+    nothing is waiting on it but the page's status check."""
+    cover_letter_jobs.start(user_id)
+    try:
+        await _write_base_cover_letter(user_id, only_if_unchanged=True)
+        cover_letter_jobs.finish(user_id)
+    except HTTPException as e:
+        logger.warning("Base cover letter after resume upload failed for user %s: %s", user_id, e.detail)
+        _cover_letter_failed(user_id, str(e.detail))
+    except Exception:
+        logger.exception("Base cover letter after resume upload failed for user %s", user_id)
+        _cover_letter_failed(user_id, "Could not write the cover letter. Please try again.")
+
+
+def _cover_letter_failed(user_id: int, message: str) -> None:
+    # Only while it is still awaited: the person's own letter, uploaded in the
+    # meantime, already ended the wait (upload_base_cover_letter).
+    if cover_letter_jobs.state(user_id) == cover_letter_jobs.WRITING:
+        cover_letter_jobs.fail(user_id, message)
+
+
+async def _write_base_cover_letter(user_id: int, only_if_unchanged: bool = False) -> str | None:
     """Write the master cover letter from the user's base resume and store it as
     a PDF. Called when the base resume is uploaded, so one letter is reused on
-    every application form, the same way the resume is. Raises HTTPException."""
+    every application form, the same way the resume is. Raises HTTPException.
+
+    `only_if_unchanged` (the background letter after an upload): stored only if,
+    by the time it is written, the resume is still the one it was written from
+    and no other cover letter has taken its place — onboarding lets the person
+    upload their own letter right after the resume, and a second resume upload
+    starts its own letter. Otherwise it is thrown away and None returned."""
     db = get_db()
     try:
         user = db.query(User).filter(User.id == user_id).first()
@@ -8961,6 +9001,14 @@ async def _write_base_cover_letter(user_id: int) -> str:
         if not user:
             os.remove(new_path)
             raise HTTPException(status_code=401, detail="Not logged in")
+        if only_if_unchanged and (user.base_resume_path != base_resume_path
+                                  or user.base_cover_letter_path != old_path):
+            logger.info("Base cover letter for user %s discarded: the resume or letter changed while it was written",
+                        user_id)
+            if os.path.exists(new_path):
+                os.remove(new_path)
+            await asyncio.to_thread(document_store.remove_file, new_path)
+            return None
         user.base_cover_letter_path = new_path
         user.base_cover_letter_filename = "cover_letter.pdf"
         user.base_cover_letter_generated_at = datetime.utcnow()

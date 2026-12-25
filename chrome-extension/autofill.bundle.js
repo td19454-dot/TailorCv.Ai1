@@ -10941,7 +10941,7 @@ ${lists.join("\n")}` : "");
       if (realSend) globalThis.chrome.runtime.sendMessage = realSend;
     }
   }
-  if (!isTopFrame && globalThis.chrome && globalThis.chrome.runtime) {
+  if (!isTopFrame && globalThis.chrome && globalThis.chrome.runtime && !globalThis.__tcvFrameListening) {
     let logFrameDiagnostics = function() {
       if (!looksLikeApplyUrl(globalThis.location.href)) return;
       try {
@@ -10960,6 +10960,7 @@ ${lists.join("\n")}` : "");
         console.warn("[TailorCV] frame diagnostics failed \u2014", e && e.message);
       }
     };
+    globalThis.__tcvFrameListening = true;
     globalThis.chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (!msg || !String(msg.type || "").startsWith("AF_")) return void 0;
       handleFrameMessage(msg).then((res) => sendResponse(res || {}));

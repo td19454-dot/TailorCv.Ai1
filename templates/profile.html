@@ -178,14 +178,17 @@
                     </section>
 
                     {# The base cover letter autofill attaches to "Cover letter" upload fields. #}
-                    <section class="pf-card pf-resume" id="pf-cover">
+                    <section class="pf-card pf-resume" id="pf-cover"{% if cover_writing %} data-writing="1"{% endif %}>
                         <div class="pf-card-head"><h2>Cover Letter</h2></div>
                         <div class="pf-resume-row">
                             <span class="pf-file-ico pf-file-cover" aria-hidden="true">
                                 <svg viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4M9 12h6M9 16h6"/></svg>
                             </span>
                             <div class="pf-resume-txt" id="pf-cover-txt">
-                                {% if has_cover_letter %}
+                                {% if cover_writing %}
+                                <strong>Your cover letter is being written from your resume…</strong>
+                                <small>About half a minute. Autofill attaches it when an application asks for one.</small>
+                                {% elif has_cover_letter %}
                                 <strong>Cover letter <span class="pf-tag">Default</span></strong>
                                 <small>{% if cover_generated %}Generated {{ cover_generated }} · {% endif %}Attached when an application asks for one</small>
                                 {% else %}
@@ -194,7 +197,7 @@
                                 {% endif %}
                             </div>
                             {% if has_resume %}
-                            <button type="button" class="jd-btn pf-pill" id="pf-cover-btn">{{ "Regenerate" if has_cover_letter else "Create cover letter" }}</button>
+                            <button type="button" class="jd-btn pf-pill" id="pf-cover-btn"{% if cover_writing %} disabled{% endif %}>{{ "Writing…" if cover_writing else ("Regenerate" if has_cover_letter else "Create cover letter") }}</button>
                             {% else %}
                             <a class="jd-btn pf-pill" href="/cover-letter">Create cover letter</a>
                             {% endif %}

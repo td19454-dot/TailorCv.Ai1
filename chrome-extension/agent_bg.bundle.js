@@ -237,6 +237,112 @@
     return run.steps.slice(-8).map((s) => ({ kind: s.kind, label: s.label, detail: s.detail }));
   }
 
+  // src/agent/access.js
+  var DOMAINS = [
+    "thetailorcv.com",
+    // Job boards (content.js ADAPTERS)
+    "linkedin.com",
+    "indeed.com",
+    "naukri.com",
+    "glassdoor.com",
+    "glassdoor.co.in",
+    "glassdoor.co.uk",
+    "ziprecruiter.com",
+    "monster.com",
+    "simplyhired.com",
+    "dice.com",
+    "wellfound.com",
+    "angel.co",
+    // Application systems (discover.js detectAts) and their posting APIs (jobsource.js)
+    "greenhouse.io",
+    "lever.co",
+    "ashbyhq.com",
+    "myworkdayjobs.com",
+    "myworkdaysite.com",
+    "workday.com",
+    "smartrecruiters.com",
+    "workable.com",
+    "icims.com",
+    "jobvite.com",
+    "bamboohr.com",
+    "taleo.net",
+    "successfactors.com",
+    "successfactors.eu",
+    "sapsf.com",
+    "sapsf.eu",
+    "oraclecloud.com"
+  ];
+  var HOST_MATCHES = DOMAINS.map((d) => `https://*.${d}/*`);
+  var JOB_WORDS = ["job", "career", "opening", "position", "vacanc", "posting", "apply", "recruit", "talent"];
+  var JOB_URL_MATCHES = JOB_WORDS.map((w) => `https://*/*${w}*`);
+  var BROAD = { origins: ["<all_urls>"] };
+  var TOP_FILES = ["env.js", "analytics.bundle.js", "styles.bundle.js", "autofill.bundle.js", "jobsource.js", "content.js"];
+  var FRAME_FILES = ["autofill.bundle.js"];
+  var JOB_SCRIPT_IDS = ["tcv-job-pages", "tcv-job-frames"];
+  function hostOf(url) {
+    try {
+      return new URL(url).hostname.toLowerCase();
+    } catch (_) {
+      return "";
+    }
+  }
+  function isListedUrl(url) {
+    const host = hostOf(url);
+    return !!host && DOMAINS.some((d) => host === d || host.endsWith(`.${d}`));
+  }
+  async function hasBroadAccess(chrome2) {
+    try {
+      return !!await chrome2.permissions.contains(BROAD);
+    } catch (_) {
+      return false;
+    }
+  }
+  async function injectInto(chrome2, tabId, opts) {
+    const o = opts || {};
+    if (o.before) await chrome2.scripting.executeScript({ target: { tabId }, func: o.before });
+    await chrome2.scripting.executeScript({ target: { tabId, allFrames: true }, files: FRAME_FILES });
+    await chrome2.scripting.executeScript({ target: { tabId }, files: TOP_FILES.filter((f) => !FRAME_FILES.includes(f)) });
+  }
+  async function injectFrame(chrome2, tabId, frameId) {
+    await chrome2.scripting.executeScript({ target: { tabId, frameIds: [frameId] }, files: FRAME_FILES });
+  }
+  async function syncJobPageScripts(chrome2) {
+    if (!chrome2.scripting || !chrome2.scripting.registerContentScripts) return false;
+    const has = await hasBroadAccess(chrome2);
+    let registered = [];
+    try {
+      registered = (await chrome2.scripting.getRegisteredContentScripts({ ids: JOB_SCRIPT_IDS })).map((s) => s.id);
+    } catch (_) {
+      registered = [];
+    }
+    if (!has) {
+      if (registered.length) await chrome2.scripting.unregisterContentScripts({ ids: registered });
+      return false;
+    }
+    if (registered.length === JOB_SCRIPT_IDS.length) return true;
+    if (registered.length) await chrome2.scripting.unregisterContentScripts({ ids: registered });
+    await chrome2.scripting.registerContentScripts([
+      {
+        id: "tcv-job-pages",
+        matches: JOB_URL_MATCHES,
+        excludeMatches: HOST_MATCHES,
+        js: TOP_FILES,
+        runAt: "document_idle",
+        persistAcrossSessions: true
+      },
+      {
+        id: "tcv-job-frames",
+        matches: JOB_URL_MATCHES,
+        excludeMatches: HOST_MATCHES,
+        js: FRAME_FILES,
+        allFrames: true,
+        runAt: "document_idle",
+        persistAcrossSessions: true
+      }
+    ]);
+    return true;
+  }
+
   // src/agent/background.js
   var BASE_URL = self.__TCV_ENV && self.__TCV_ENV.BASE_URL || "https://thetailorcv.com";
   var SETTLE_MS = 900;
@@ -250,7 +356,10 @@
     READ_MS: 700,
     LOAD_WAIT_MS: 15e3,
     LOADING_RECHECK_MS: 3e3,
-    LOADING_WATCH_MS: 2 * 60 * 1e3
+    LOADING_WATCH_MS: 2 * 60 * 1e3,
+    // After a page's HTML is ready, before the agent loads TailorCV into it:
+    // Chrome's own job-page loading runs at document idle, just after.
+    INJECT_SETTLE_MS: 600
   }, typeof self !== "undefined" && self.__TCV_AGENT_TIMING || {});
   var RELOOKS = 2;
   var key = (tabId) => `tcv_agent:${tabId}`;
@@ -340,7 +449,7 @@
     await save(run);
     await render(run);
   }
-  function hostOf(url) {
+  function hostOf2(url) {
     try {
       return new URL(url).host;
     } catch (_) {
@@ -349,7 +458,7 @@
   }
   async function adopt(run, fromTab, toTabId, url) {
     if (fromTab === toTabId) return;
-    const host = hostOf(url) || "the new tab";
+    const host = hostOf2(url) || "the new tab";
     mark(toTabId, `opened ${host}`);
     await render(run, { status: "moved", message: `Continuing in the ${host} tab.` });
     run.tabId = toTabId;
@@ -370,7 +479,7 @@
     try {
       tab = await chrome.tabs.create({ url, openerTabId: from, active: true });
     } catch (e) {
-      await pauseRun(run, `Couldn't open ${hostOf(url) || "the application"} \u2014 open it by hand, then press Continue.`);
+      await pauseRun(run, `Couldn't open ${hostOf2(url) || "the application"} \u2014 open it by hand, then press Continue.`);
       return;
     }
     await adopt(run, from, tab.id, url);
@@ -661,9 +770,24 @@
     }
   }
   async function handleMessage(msg, sender) {
+    if (msg.type === "AGENT_GRANTED") return onGranted(Number(msg.tabId), !!msg.granted);
     const tabId = sender && sender.tab && sender.tab.id;
     if (tabId == null) return { error: "no_tab" };
     const now = Date.now();
+    if (msg.type === "AGENT_ACCESS") {
+      if (await hasBroadAccess(chrome)) return { data: { granted: true } };
+      await openGrantWindow(tabId);
+      return { data: { granted: false, asked: true } };
+    }
+    if (msg.type === "AGENT_ACCESS_STATE") return { data: { granted: await hasBroadAccess(chrome) } };
+    if (msg.type === "AGENT_ACCESS_REMOVE") {
+      try {
+        await chrome.permissions.remove(BROAD);
+      } catch (_) {
+      }
+      await syncJobPageScripts(chrome);
+      return { data: { granted: await hasBroadAccess(chrome) } };
+    }
     if (msg.type === "AGENT_START") {
       const job = msg.job || {};
       const run2 = newRun({ tabId, job: {
@@ -795,6 +919,79 @@
     }
     return { error: "Unknown agent message" };
   }
+  var GRANT_PAGE = "grant.html";
+  async function openGrantWindow(tabId) {
+    const url = chrome.runtime.getURL(`${GRANT_PAGE}?tab=${encodeURIComponent(tabId)}`);
+    try {
+      await chrome.windows.create({ url, type: "popup", width: 460, height: 540, focused: true });
+    } catch (_) {
+      await chrome.tabs.create({ url, active: true });
+    }
+  }
+  async function onGranted(tabId, granted) {
+    const has = await hasBroadAccess(chrome);
+    await syncJobPageScripts(chrome);
+    if (!Number.isFinite(tabId)) return { data: { granted: has } };
+    const run = await load(tabId);
+    if (has && run && run.pauseKind === "access") {
+      try {
+        await injectInto(chrome, tabId);
+      } catch (_) {
+      }
+      await sleep(PING_MS);
+      await render(run);
+    }
+    try {
+      await toTab(tabId, { type: "AGENT_ACCESS_RESULT", granted: has && granted });
+    } catch (_) {
+    }
+    return { data: { granted: has } };
+  }
+  async function answers(tabId) {
+    try {
+      return !!await toTab(tabId, { type: "AGENT_PING" });
+    } catch (_) {
+      return false;
+    }
+  }
+  async function loadInRunTab(d) {
+    if (!d || d.tabId == null || d.tabId < 0 || !/^https?:/.test(d.url || "") || isListedUrl(d.url)) return;
+    const run = await load(d.tabId);
+    if (!run) return;
+    if (!await hasBroadAccess(chrome)) {
+      if (d.frameId !== 0 || run.status !== "running") return;
+      await pauseRun(run, `TailorCV needs access to ${hostOf2(d.url)} to carry on. Allow it in the window that opened, then press Continue.`, { kind: "access" });
+      await openGrantWindow(d.tabId);
+      return;
+    }
+    await sleep(TIMING.INJECT_SETTLE_MS);
+    try {
+      if (d.frameId === 0) {
+        if (await answers(d.tabId)) return;
+        await injectInto(chrome, d.tabId);
+        tlog(d.tabId, `loaded TailorCV on ${hostOf2(d.url)}`);
+      } else {
+        await injectFrame(chrome, d.tabId, d.frameId);
+      }
+    } catch (e) {
+      tlog(d.tabId, `could not load TailorCV on ${hostOf2(d.url)}: ${e && e.message}`);
+    }
+  }
+  if (chrome.webNavigation && chrome.webNavigation.onDOMContentLoaded) {
+    chrome.webNavigation.onDOMContentLoaded.addListener((d) => loadInRunTab(d).catch((err) => console.warn("[TailorCV agent] load failed \u2014", err && err.message)));
+  }
+  if (chrome.permissions && chrome.permissions.onAdded) {
+    chrome.permissions.onAdded.addListener(() => {
+      syncJobPageScripts(chrome).catch(() => {
+      });
+    });
+    chrome.permissions.onRemoved.addListener(() => {
+      syncJobPageScripts(chrome).catch(() => {
+      });
+    });
+  }
+  if (chrome.permissions) syncJobPageScripts(chrome).catch(() => {
+  });
   if (chrome.webNavigation && chrome.webNavigation.onCreatedNavigationTarget) {
     chrome.webNavigation.onCreatedNavigationTarget.addListener(async (d) => {
       const run = await load(d.sourceTabId);
@@ -804,7 +1001,7 @@
     });
   }
   if (chrome.webNavigation && chrome.webNavigation.onDOMContentLoaded) {
-    const where = (d) => `${d.frameId === 0 ? "page" : "frame"} ${hostOf(d.url) || d.url}`;
+    const where = (d) => `${d.frameId === 0 ? "page" : "frame"} ${hostOf2(d.url) || d.url}`;
     const watched = (d) => marks.has(d.tabId) && /^https?:/.test(d.url || "");
     chrome.webNavigation.onDOMContentLoaded.addListener((d) => {
       if (watched(d)) tlog(d.tabId, `${where(d)}: HTML ready`);
@@ -842,4 +1039,5 @@
     });
   });
   self.__tcvAgent = { handleMessage };
+  self.__tcvAccess = { injectInto: (tabId, opts) => injectInto(chrome, tabId, opts) };
 })();

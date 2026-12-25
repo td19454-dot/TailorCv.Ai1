@@ -993,6 +993,11 @@
             <input type="checkbox" id="tcvAutoSkills">
             <span class="tcv-switch-track" aria-hidden="true"></span>
           </label>
+          <label class="tcv-account-item tcv-account-switch" title="TailorCV on job pages of every company's careers site, and the agent following your application there. Never on other sites you visit.">
+            <span>Run on every company careers site</span>
+            <input type="checkbox" id="tcvBroadAccess">
+            <span class="tcv-switch-track" aria-hidden="true"></span>
+          </label>
           <a class="tcv-account-item" href="${BASE_URL}/extension#ext-base-resume" target="_blank">Change base resume</a>
           <a class="tcv-account-item" href="${BASE_URL}/extension#ext-resume-template" target="_blank">Change resume template</a>
           <a class="tcv-account-item" href="${BASE_URL}/extension#ext-cover-template" target="_blank">Change cover letter template</a>
@@ -1147,6 +1152,19 @@
       }
       autoSkillsInput.checked = !!(res.data && res.data.autoAddSkills);
       track('auto_add_skills_toggled', { enabled: autoSkillsInput.checked, via: 'account_menu' });
+    });
+
+    // The optional access (src/agent/access.js): on opens the Allow window,
+    // off gives it back. Shows the real state, whatever was asked.
+    const broadInput = sb.querySelector('#tcvBroadAccess');
+    sendMessage({ type: 'AGENT_ACCESS_STATE' }).then(res => syncBroadSwitch(!!(res && res.data && res.data.granted)));
+    broadInput.addEventListener('change', async () => {
+      const want = broadInput.checked;
+      broadInput.disabled = true;
+      const res = await sendMessage({ type: want ? 'AGENT_ACCESS' : 'AGENT_ACCESS_REMOVE' });
+      broadInput.disabled = false;
+      syncBroadSwitch(!!(res && res.data && res.data.granted));
+      track('broad_access_toggled', { enabled: want, via: 'account_menu' });
     });
 
     sb.querySelector('#tcvCopyStructure').addEventListener('click', async () => {
@@ -3684,6 +3702,61 @@
       && currentView !== 'running' && currentView !== 'results';
   }
 
+  // ── the agent's one-time access (src/agent/access.js, grant.html) ──
+  let agentAccessWait = null;   // the start that waits for the Allow window: its opts
+
+  const ACCESS_CARD = {
+    asked: {
+      title: 'Allow the agent to follow your application',
+      msg: 'The application moves from here to the company’s own careers site. Chrome needs your OK once, so the agent can work there: click Allow in the TailorCV window that opened.',
+      primary: 'Open the window again', secondary: 'Cancel',
+    },
+    granted: {
+      title: 'Allowed',
+      msg: 'The agent can now follow your applications from site to site. You won’t be asked again.',
+      primary: 'Start the agent ▸', secondary: 'Cancel',
+    },
+    refused: {
+      title: 'Not allowed',
+      msg: 'Without it the agent can’t follow the application onto the company’s site. Autofill still works here and on the major job sites.',
+      primary: 'Ask again', secondary: 'Back',
+    },
+  };
+
+  /** The card while the agent waits for its one-time access: asked, granted or refused. */
+  function drawAgentAccess(state) {
+    if (!body) return;
+    const c = ACCESS_CARD[state] || ACCESS_CARD.asked;
+    currentView = 'access';
+    body.innerHTML = `
+      <div class="tcv-af-panel">
+        <div class="tcv-af-auto tcv-af-auto-${state === 'refused' ? 'stopped' : 'paused'}" id="tcvAgentAccess">
+          <div class="tcv-af-auto-title">${esc(c.title)}</div>
+          <div class="tcv-af-auto-msg">${esc(c.msg)}</div>
+          <div class="tcv-af-auto-actions">
+            <button class="tcv-btn tcv-btn-start tcv-btn-cta" id="tcvAgentAccessGo">${esc(c.primary)}</button>
+            <button class="tcv-btn tcv-btn-outline-accent" id="tcvAgentAccessBack">${esc(c.secondary)}</button>
+          </div>
+        </div>
+        <div class="tcv-af-note tcv-af-note-quiet">
+          TailorCV runs only on job pages and in the tab the agent is driving, never on other sites you visit.
+        </div>
+      </div>`;
+    body.querySelector('#tcvAgentAccessGo').addEventListener('click', () => startAgent(agentAccessWait || {}));
+    body.querySelector('#tcvAgentAccessBack').addEventListener('click', () => {
+      agentAccessWait = null;
+      if (hasForm()) renderApplyReady();
+      else if (lastJob) renderReady(lastJob);
+      else refreshFull();
+    });
+  }
+
+  /** The account menu's "every careers site" switch, to the access Chrome holds. */
+  function syncBroadSwitch(granted) {
+    const input = sb && sb.querySelector('#tcvBroadAccess');
+    if (input) input.checked = !!granted;
+  }
+
   /** This tab's agent run is paused, waiting for the user to continue it. */
   function agentPausedHere() {
     return !!(AF.agent && agentView && agentView.status === 'paused');
@@ -3883,6 +3956,17 @@
 
   async function startAgent(opts) {
     if (!AF || !AF.agent || applyBusy) return;
+    // The agent follows the application onto sites the install did not grant
+    // (the company's careers site, its ATS): asked for once, before anything
+    // is pressed, or the Apply below would open a site it cannot follow. Still
+    // inside the person's click: Chrome's activation outlasts this short wait.
+    const access = await sendMessage({ type: 'AGENT_ACCESS' });
+    if (access && access.data && !access.data.granted) {
+      agentAccessWait = opts || {};
+      drawAgentAccess('asked');
+      return;
+    }
+    agentAccessWait = null;
     const fromPosting = !!(opts && opts.fromPosting) && !hasForm();
     let clicked = null;
     let fp = '';
@@ -4038,6 +4122,11 @@
         return { ok: true };
       case 'AGENT_RENDER':
         await renderAgentView(msg.run);
+        return { ok: true };
+      case 'AGENT_ACCESS_RESULT':
+        // The Allow window's answer: the start waiting for it can go on.
+        if (agentAccessWait) drawAgentAccess(msg.granted ? 'granted' : 'refused');
+        syncBroadSwitch(!!msg.granted);
         return { ok: true };
       default:
         return null;

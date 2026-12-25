@@ -913,9 +913,10 @@
   // Same endpoint as the Chrome-extension settings page. It also stores the
   // resume template / style / cover design, and resets them to defaults when
   // they're left out — so the current ones are read first and sent back.
-  // The server writes a fresh cover letter before answering (~30 s), then the
-  // page reloads so work, education, projects and the letter all reflect the
-  // new resume. Open cards have already autosaved by then.
+  // The server answers once the resume is saved and writes its cover letter
+  // afterwards (~30 s); the page reloads at once so work, education and
+  // projects reflect the new resume, and the Cover Letter card waits for the
+  // letter (watchCoverLetter). Open cards have already autosaved by then.
 
   var resumeCard = document.getElementById("pf-resume");
   var resumeInput = document.getElementById("pf-resume-file");
@@ -941,7 +942,7 @@
     var label = resumeBtn.textContent;
     resumeBtn.disabled = true;
     resumeBtn.textContent = "Uploading…";
-    resumeMsg("Uploading " + file.name + " and writing a matching cover letter — about half a minute.");
+    resumeMsg("Uploading " + file.name + "…");
     fetch("/api/extension/base-resume", { credentials: "same-origin" })
       .then(function (r) { return r.ok ? r.json() : {}; })
       .catch(function () { return {}; })
@@ -976,6 +977,7 @@
           });
         } catch (e) { /* extension not installed */ }
         resumeMsg("✓ Resume uploaded. Refreshing your profile…", "ok");
+        if (res.body && res.body.cover_letter === "writing") showCoverWriting();
         try { sessionStorage.removeItem("pf-resume-reloaded"); } catch (e) { /* storage blocked */ }
         flushAll();
         setTimeout(function () { window.location.reload(); }, 700);
@@ -1040,14 +1042,7 @@
           coverBtn.textContent = label;
           return;
         }
-        var today = new Date().toLocaleDateString(undefined, { day: "2-digit", month: "short", year: "numeric" });
-        document.getElementById("pf-cover-txt").innerHTML =
-          '<strong>Cover letter <span class="pf-tag">Default</span></strong>' +
-          '<small>Generated ' + esc(today) + ' · Attached when an application asks for one</small>';
-        coverBtn.textContent = "Regenerate";
-        status.textContent = "";
-        notifyExtension();
-        toast("✓ Cover letter ready. Autofill will attach it from now on.");
+        showCoverReady();
       })
       .catch(function () {
         status.textContent = "Couldn't reach TailorCV. Check your connection and try again.";
@@ -1056,6 +1051,75 @@
       })
       .then(function () { coverBtn.disabled = false; });
   });
+
+  /** The card once a letter is ready: what autofill attaches from now on. */
+  function showCoverReady() {
+    var today = new Date().toLocaleDateString(undefined, { day: "2-digit", month: "short", year: "numeric" });
+    document.getElementById("pf-cover-txt").innerHTML =
+      '<strong>Cover letter <span class="pf-tag">Default</span></strong>' +
+      '<small>Generated ' + esc(today) + ' · Attached when an application asks for one</small>';
+    var status = document.getElementById("pf-cover-status");
+    status.textContent = "";
+    status.className = "pf-status pf-cover-status";
+    if (coverBtn) { coverBtn.textContent = "Regenerate"; coverBtn.disabled = false; }
+    notifyExtension();
+    toast("✓ Cover letter ready. Autofill will attach it from now on.");
+  }
+
+  /** The card while the letter a resume upload started is being written. */
+  function showCoverWriting() {
+    var txt = document.getElementById("pf-cover-txt");
+    if (!txt) return;
+    txt.innerHTML = '<strong>Your cover letter is being written from your resume…</strong>' +
+      '<small>About half a minute. Autofill attaches it when an application asks for one.</small>';
+    if (coverBtn) { coverBtn.disabled = true; coverBtn.textContent = "Writing…"; }
+  }
+
+  // The letter a resume upload started is written after the upload answered
+  // (main.py _write_base_cover_letter_in_background). Its card asks how it is
+  // going every few seconds, and turns into the ready letter, or an error with
+  // the button back, when it is done. Gives up after the server's own limit.
+  var COVER_POLL_MS = 3000;
+  var COVER_GIVE_UP_MS = 5 * 60 * 1000;
+
+  function watchCoverLetter() {
+    var card = document.getElementById("pf-cover");
+    if (!card || card.getAttribute("data-writing") !== "1") return;
+    var startedAt = Date.now();
+    function look() {
+      fetch("/api/dashboard/base-cover-letter", { credentials: "same-origin" })
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .catch(function () { return null; })
+        .then(function (s) {
+          if (s && s.writing && Date.now() - startedAt < COVER_GIVE_UP_MS) {
+            setTimeout(look, COVER_POLL_MS);
+            return;
+          }
+          if (!s) { setTimeout(look, COVER_POLL_MS * 2); return; }   // offline for a moment
+          card.removeAttribute("data-writing");
+          if (s.has_base_cover_letter && !s.failed && !s.writing) { showCoverReady(); return; }
+          // Failed (or never finished). A letter from before this resume is
+          // still the one attached, and the card says so rather than "none".
+          var status = document.getElementById("pf-cover-status");
+          status.className = "pf-status pf-cover-status pf-err";
+          var txt = document.getElementById("pf-cover-txt");
+          if (s.has_base_cover_letter) {
+            var at = s.generated_at ? new Date(s.generated_at).toLocaleDateString(undefined, { day: "2-digit", month: "short", year: "numeric" }) : "";
+            txt.innerHTML = '<strong>Cover letter <span class="pf-tag">Default</span></strong>' +
+              '<small>' + (at ? 'Generated ' + esc(at) + ' · ' : '') + 'Attached when an application asks for one</small>';
+            status.textContent = "Couldn't write a new cover letter from this resume — your previous one is still attached. Try Regenerate.";
+            if (coverBtn) { coverBtn.disabled = false; coverBtn.textContent = "Regenerate"; }
+          } else {
+            txt.innerHTML = '<strong>0 cover letters</strong>' +
+              '<small>Write one from your resume — autofill attaches it when an application asks for one.</small>';
+            status.textContent = s.error || "Couldn't write the cover letter. Try again.";
+            if (coverBtn) { coverBtn.disabled = false; coverBtn.textContent = "Create cover letter"; }
+          }
+        });
+    }
+    setTimeout(look, COVER_POLL_MS);
+  }
+  watchCoverLetter();
 
   // ── saved answers ──────────────────────────────────────────
 

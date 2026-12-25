@@ -34,6 +34,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 
+import cover_letter_jobs
 import document_store
 from database import SessionLocal
 from models import User, UserApplyProfile, UserApplyQA
@@ -932,6 +933,9 @@ async def profile_page(request: Request):
             "resume_uploaded": uploaded.strftime("%d %b %Y") if uploaded else "",
             "has_cover_letter": has_cover,
             "cover_generated": cover_at.strftime("%d %b %Y") if cover_at else "",
+            # The letter a resume upload started, still being written: the
+            # card says so and the page waits for it (profile_page.js).
+            "cover_writing": cover_letter_jobs.state(user.id) == cover_letter_jobs.WRITING,
             # The "Auto Apply Job" panel: this page is also the extension's page
             # now (logged-in /extension redirects here) — install link and the
             # designs the extension downloads in.

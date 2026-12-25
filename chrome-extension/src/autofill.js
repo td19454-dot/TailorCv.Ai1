@@ -289,7 +289,11 @@ async function selfTest() {
 
 // Sub-frames answer messages and do nothing else. The top frame's listener lives
 // in content.js, alongside the rest of the panel's messaging.
-if (!isTopFrame && globalThis.chrome && globalThis.chrome.runtime) {
+// Once per frame: the bundle can load twice in one (Chrome's job-page
+// registration and the agent's own injection, src/agent/access.js), and a
+// second listener would run every fill twice.
+if (!isTopFrame && globalThis.chrome && globalThis.chrome.runtime && !globalThis.__tcvFrameListening) {
+  globalThis.__tcvFrameListening = true;
   globalThis.chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (!msg || !String(msg.type || '').startsWith('AF_')) return undefined;
     handleFrameMessage(msg).then(res => sendResponse(res || {}));

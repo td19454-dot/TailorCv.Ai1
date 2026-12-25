@@ -15,6 +15,7 @@
 // submit click even if everything here were wrong.
 
 import * as P from './policy.js';
+import * as A from './access.js';
 
 const BASE_URL = (self.__TCV_ENV && self.__TCV_ENV.BASE_URL) || 'https://thetailorcv.com';
 
@@ -34,6 +35,9 @@ const TIMING = Object.assign({
   LOAD_WAIT_MS: 15000,
   LOADING_RECHECK_MS: 3000,
   LOADING_WATCH_MS: 2 * 60 * 1000,
+  // After a page's HTML is ready, before the agent loads TailorCV into it:
+  // Chrome's own job-page loading runs at document idle, just after.
+  INJECT_SETTLE_MS: 600,
 }, (typeof self !== 'undefined' && self.__TCV_AGENT_TIMING) || {});
 
 // How many times a page that changed while the model read it is judged again
@@ -478,9 +482,27 @@ async function askModel(run, snap) {
 // ── events ─────────────────────────────────────────────────────────────────
 
 async function handleMessage(msg, sender) {
+  // grant.html's answer: an extension page, not a tab, so it names the tab
+  // that asked.
+  if (msg.type === 'AGENT_GRANTED') return onGranted(Number(msg.tabId), !!msg.granted);
   const tabId = sender && sender.tab && sender.tab.id;
   if (tabId == null) return { error: 'no_tab' };
   const now = Date.now();
+
+  if (msg.type === 'AGENT_ACCESS') {
+    // Asked before the agent's first step, and before anything is pressed: an
+    // Apply pressed without the access would open a careers site the agent
+    // could not follow.
+    if (await A.hasBroadAccess(chrome)) return { data: { granted: true } };
+    await openGrantWindow(tabId);
+    return { data: { granted: false, asked: true } };
+  }
+  if (msg.type === 'AGENT_ACCESS_STATE') return { data: { granted: await A.hasBroadAccess(chrome) } };
+  if (msg.type === 'AGENT_ACCESS_REMOVE') {
+    try { await chrome.permissions.remove(A.BROAD); } catch (_) { /* not held */ }
+    await A.syncJobPageScripts(chrome);
+    return { data: { granted: await A.hasBroadAccess(chrome) } };
+  }
 
   if (msg.type === 'AGENT_START') {
     const job = msg.job || {};
@@ -629,6 +651,88 @@ async function handleMessage(msg, sender) {
   return { error: 'Unknown agent message' };
 }
 
+// ── access (access.js) ─────────────────────────────────────────────────────
+
+const GRANT_PAGE = 'grant.html';
+
+/** The one-time Allow window: Chrome only asks from a click in the extension's own page. */
+async function openGrantWindow(tabId) {
+  const url = chrome.runtime.getURL(`${GRANT_PAGE}?tab=${encodeURIComponent(tabId)}`);
+  try {
+    await chrome.windows.create({ url, type: 'popup', width: 460, height: 540, focused: true });
+  } catch (_) {
+    await chrome.tabs.create({ url, active: true });
+  }
+}
+
+/**
+ * The person answered the Allow window. Granted: Chrome loads TailorCV on job
+ * pages from now on, and a run paused for the access has its scripts loaded
+ * where it stands. Either way the tab that asked is told.
+ */
+async function onGranted(tabId, granted) {
+  const has = await A.hasBroadAccess(chrome);
+  await A.syncJobPageScripts(chrome);
+  if (!Number.isFinite(tabId)) return { data: { granted: has } };
+  const run = await load(tabId);
+  if (has && run && run.pauseKind === 'access') {
+    try { await A.injectInto(chrome, tabId); } catch (_) { /* the page went away */ }
+    await sleep(PING_MS);
+    await render(run);
+  }
+  try { await toTab(tabId, { type: 'AGENT_ACCESS_RESULT', granted: has && granted }); } catch (_) { /* no panel there */ }
+  return { data: { granted: has } };
+}
+
+/** Whether the top frame of a tab already runs TailorCV. */
+async function answers(tabId) {
+  try { return !!(await toTab(tabId, { type: 'AGENT_PING' })); } catch (_) { return false; }
+}
+
+/**
+ * A page in a run's tab, on a site the install did not grant: the agent loads
+ * TailorCV there itself, so the run can follow the application from the
+ * careers site to its ATS. Only in a tab holding a run; nowhere else.
+ */
+async function loadInRunTab(d) {
+  if (!d || d.tabId == null || d.tabId < 0 || !/^https?:/.test(d.url || '') || A.isListedUrl(d.url)) return;
+  const run = await load(d.tabId);
+  if (!run) return;
+  if (!(await A.hasBroadAccess(chrome))) {
+    if (d.frameId !== 0 || run.status !== 'running') return;
+    await pauseRun(run, `TailorCV needs access to ${hostOf(d.url)} to carry on. Allow it in the window that opened, then press Continue.`, { kind: 'access' });
+    await openGrantWindow(d.tabId);
+    return;
+  }
+  // Chrome's own job-page registration may load it at document idle, just
+  // after this: given the moment, and checked, before loading it again.
+  await sleep(TIMING.INJECT_SETTLE_MS);
+  try {
+    if (d.frameId === 0) {
+      if (await answers(d.tabId)) return;
+      await A.injectInto(chrome, d.tabId);
+      tlog(d.tabId, `loaded TailorCV on ${hostOf(d.url)}`);
+    } else {
+      await A.injectFrame(chrome, d.tabId, d.frameId);
+    }
+  } catch (e) {
+    tlog(d.tabId, `could not load TailorCV on ${hostOf(d.url)}: ${e && e.message}`);
+  }
+}
+
+if (chrome.webNavigation && chrome.webNavigation.onDOMContentLoaded) {
+  chrome.webNavigation.onDOMContentLoaded.addListener(d => loadInRunTab(d)
+    .catch(err => console.warn('[TailorCV agent] load failed —', err && err.message)));
+}
+
+// Chrome's job-page loading follows the access: on worker start, and whenever
+// it is granted or taken away (chrome://extensions, the account menu).
+if (chrome.permissions && chrome.permissions.onAdded) {
+  chrome.permissions.onAdded.addListener(() => { A.syncJobPageScripts(chrome).catch(() => {}); });
+  chrome.permissions.onRemoved.addListener(() => { A.syncJobPageScripts(chrome).catch(() => {}); });
+}
+if (chrome.permissions) A.syncJobPageScripts(chrome).catch(() => {});
+
 // A tab the run's own click opened: the run moves there.
 if (chrome.webNavigation && chrome.webNavigation.onCreatedNavigationTarget) {
   chrome.webNavigation.onCreatedNavigationTarget.addListener(async (d) => {
@@ -683,3 +787,5 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 });
 
 self.__tcvAgent = { handleMessage };
+// The toolbar click's loading (background.js), the same as the agent's.
+self.__tcvAccess = { injectInto: (tabId, opts) => A.injectInto(chrome, tabId, opts) };

@@ -80,6 +80,8 @@ function loadPage(html, url, withAutofill, opts) {
       case 'AGENT_STATUS': return { data: options.agentStatus ? options.agentStatus() : null };
       // The worker's reply to the page's agent events, when a test plays the worker.
       case 'AGENT_EVENT': return { data: options.agentEvent ? options.agentEvent(msg) : null };
+      // The agent's one-time access (src/agent/access.js), when a test plays it.
+      case 'AGENT_ACCESS': return { data: options.agentAccess ? options.agentAccess() : null };
       // The worker's reply to the agent's Stop.
       case 'AGENT_STOP': return { data: options.agentStop ? options.agentStop() : null };
       default: return { data: null };
@@ -1351,6 +1353,58 @@ test('agent fill: Stop on the scanning screen ends the run at once, and the AI\'
   ok(!page.sent.some(m => m.type === 'AGENT_EVENT' && (m.kind === 'fill_done' || m.kind === 'paused')),
      'and the stopped fill reports nothing that would move the run on');
   ok(/Stopped/.test(doc.getElementById('tailorcv-sidebar').textContent), 'still on the Stopped card');
+});
+
+// The agent's one-time access: asked before anything is pressed, since an
+// Apply pressed without it opens a careers site the agent cannot follow.
+async function agentAccessPage(granted) {
+  const access = { granted };
+  // A posting with its own Apply: the panel's Start Application starts the agent.
+  const html = JSON_LD_PAGE.replace('</body>', '<main><a class="apply-btn" href="https://careers.acme.test/apply/42">Apply now</a></main></body>');
+  const page = loadPage(html, 'https://careers.acme.test/jobs/42', true, {
+    agentAccess: () => ({ granted: access.granted, asked: !access.granted }),
+  });
+  ok(await waitForText(page, /Start Application/, 10000), 'Start Application is offered');
+  return { page, access };
+}
+
+test('agent without the access: the Allow card, and nothing pressed or started', async () => {
+  const { page } = await agentAccessPage(false);
+  page.document.getElementById('tcvStartAppBtn').click();
+  ok(await waitForText(page, /Allow the agent to follow your application/, 3000), 'the Allow card');
+  ok(page.sent.some(m => m.type === 'AGENT_ACCESS'), 'asked first');
+  ok(!page.sent.some(m => m.type === 'AGENT_START'), 'the run does not start without it');
+  ok(/never on other sites you visit/i.test(page.document.getElementById('tailorcv-sidebar').textContent));
+});
+
+test('agent access granted in the window: one press starts the run; refused: back to the job as it was', async () => {
+  const { page, access } = await agentAccessPage(false);
+  page.document.getElementById('tcvStartAppBtn').click();
+  ok(await waitForText(page, /Allow the agent/, 3000));
+  access.granted = true;
+  page.push({ type: 'AGENT_ACCESS_RESULT', granted: true });
+  ok(await waitForText(page, /Start the agent/, 3000), 'the card says it is allowed');
+  page.document.getElementById('tcvAgentAccessGo').click();
+  const until = Date.now() + 3000;
+  while (!page.sent.some(m => m.type === 'AGENT_START') && Date.now() < until) await new Promise(r => setTimeout(r, 20));
+  ok(page.sent.some(m => m.type === 'AGENT_START'), 'the run starts');
+
+  const refused = await agentAccessPage(false);
+  refused.page.document.getElementById('tcvStartAppBtn').click();
+  ok(await waitForText(refused.page, /Allow the agent/, 3000));
+  refused.page.push({ type: 'AGENT_ACCESS_RESULT', granted: false });
+  ok(await waitForText(refused.page, /Not allowed/, 3000));
+  refused.page.document.getElementById('tcvAgentAccessBack').click();
+  ok(await waitForText(refused.page, /Start Application/, 3000), 'back to the job, as it was');
+});
+
+test('agent with the access already held: it starts as before, no card', async () => {
+  const { page } = await agentAccessPage(true);
+  page.document.getElementById('tcvStartAppBtn').click();
+  const until = Date.now() + 3000;
+  while (!page.sent.some(m => m.type === 'AGENT_START') && Date.now() < until) await new Promise(r => setTimeout(r, 20));
+  ok(page.sent.some(m => m.type === 'AGENT_START'));
+  ok(!page.document.getElementById('tcvAgentAccess'), 'no Allow card');
 });
 
 // A fill inside a frame whose reply came back as this error (background.js).

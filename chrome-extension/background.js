@@ -515,6 +515,17 @@ chrome.action.onClicked.addListener(async (tab) => {
     // Nothing listening in the top frame: inject now.
   }
 
+  // The agent's loader (src/agent/access.js), when its bundle loaded: the same
+  // files in the same order the agent puts into a careers site.
+  if (self.__tcvAccess) {
+    try {
+      await self.__tcvAccess.injectInto(tab.id, { before: () => { window.__tailorcvFromToolbar = true; } });
+    } catch (e) {
+      console.warn('TailorCV: cannot run on this page —', e.message);
+    }
+    return;
+  }
+
   try {
     await chrome.scripting.executeScript({
       target: { tabId: tab.id },
@@ -533,6 +544,7 @@ chrome.action.onClicked.addListener(async (tab) => {
     await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['env.js'] });
     await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['analytics.bundle.js'] });
     await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['styles.bundle.js'] });
+    await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['jobsource.js'] });
     await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['content.js'] });
   } catch (e) {
     // chrome:// pages, the Web Store and PDF viewers can never be injected into.
