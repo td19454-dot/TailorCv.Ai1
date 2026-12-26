@@ -1,6 +1,6 @@
 {
   "manifest_version": 3,
-  "name": "Auto Apply Job",
+  "name": "Hilsa: The AI Agent That Applies to Jobs for You",
   "version": "3.3.0",
   "description": "Tailor your resume to any job posting, write a matching cover letter, and autofill job application forms — you review and submit.",
   "permissions": [
@@ -147,7 +147,7 @@
     }
   ],
   "action": {
-    "default_title": "Auto Apply Job",
+    "default_title": "Hilsa",
     "default_icon": {
       "16": "icons/icon16.png",
       "48": "icons/icon48.png",

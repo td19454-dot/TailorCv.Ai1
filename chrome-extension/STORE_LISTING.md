@@ -2,25 +2,74 @@
 
 Reference only — not used by the extension itself. Not for deployment.
 
+## Name
+
+Comes from `manifest.json` (`"name"`): currently **Hilsa: The AI Agent That Applies to Jobs for You** (the toolbar tooltip, `action.default_title`, is just "Hilsa"). The privacy policy (section 04) calls it "Hilsa by TailorCV" to match. If the name changes, change both.
+
 ## Short description (≤132 characters)
 
-Tailor your resume to any job posting and download it in one click.
+Autofill job applications from your profile, tailor your resume and cover letter to each job. You review and press Submit.
 
 ## Full description
 
-TailorCV — AI Resume Optimizer rewrites your resume to match a specific job posting — automatically — without leaving the job page. It works on the major job boards, and on any other job page you open it on.
+Plain text: the store keeps line breaks but renders no Markdown, so the bullets are "•" characters. Paste everything inside the block.
 
-How it works:
-1. Set up your base resume and preferred template once at thetailorcv.com/extension.
-2. Open any job posting on a supported job board, or click the toolbar icon on any other job page.
-3. Click the TailorCV panel that appears on the page (or click the toolbar icon).
-4. Click "Tailor & Download Resume" — your resume is rewritten to match that job's description and downloaded as a PDF, ready to submit.
+```
+Hilsa is an AI agent that applies to jobs for you. Open a job, start Hilsa, and it clicks Apply, follows the application to the company's careers site, fills in every page from your profile, and attaches a resume tailored to that job. It stops at the final review — you check everything and press Submit yourself.
 
-Every resume you tailor is also saved to your TailorCV account, so you can find it later on the "My Resumes" page along with the job it was written for.
+Made by TailorCV. Works with your free TailorCV account.
 
-A TailorCV account is required (free tier included — sign up or log in directly from the extension panel, including "Continue with Google"). Free accounts include a limited number of tailored resumes per month; TailorCV Pro removes that limit.
 
-TailorCV runs only on job sites and job pages: it reads the job title, company and description, and the application form you choose to fill. Its apply agent, if you start it, follows your application from the job posting to the company's careers site, in that one tab. It does not run on, read or change any other site you visit — no email, social feeds, chat or shopping.
+🚀 WHAT HILSA DOES
+
+• Applies for you, page by page
+Start Hilsa on a job posting and it moves the application forward on its own: from the job board to the employer's site, through each step of the form, up to the final review page. It pauses whenever it needs you — a password, a verification code, or a question your profile doesn't answer — and carries on when you're done.
+
+• Fills application forms in seconds
+Workday, Greenhouse, Lever, Ashby, iCIMS, SmartRecruiters, Workable, Jobvite, BambooHR, Taleo, SAP SuccessFactors and Oracle forms are filled from your TailorCV profile: contact details, work history, education, links, preferences and screening questions. Your resume and cover letter are attached to the upload fields.
+
+• Learns your answers
+Answer a new question once and Hilsa can reuse it on your next application, so you never type the same answer twice. You can review and delete saved answers on your profile page.
+
+• Tailors your resume to every job
+Most companies filter resumes with Applicant Tracking Systems (ATS) before a recruiter reads them, and one resume sent everywhere gets filtered out. Hilsa rewrites your resume for the job you're viewing: it matches the job description's wording, brings your most relevant experience forward and sharpens your bullet points, then generates a clean, ATS-friendly PDF. It only uses skills your resume actually shows — it never invents experience.
+
+• Writes cover letters
+A cover letter written for the job and company you're viewing, ready to attach or download.
+
+• Shows your skill match
+See which of the job's required skills your resume covers, and which it doesn't, before you apply.
+
+• Keeps every version
+Each tailored resume is saved to your TailorCV account with the job it was written for, so you always know which resume you sent where.
+
+
+💼 HOW TO START
+
+1. Install Hilsa and log in — or sign up free, including "Continue with Google".
+2. Set up your profile once at thetailorcv.com/onboarding: upload your resume and most of it fills in for you, then check the rest. Takes about 5 minutes.
+3. Open a job on LinkedIn, Indeed, Naukri, Glassdoor, ZipRecruiter, Monster, Dice, Wellfound or SimplyHired, and open the Hilsa panel.
+4. Start the agent — or tailor your resume, write a cover letter, or click "Autofill this page" on an application form.
+
+
+🔒 YOUR DATA AND YOUR CONTROL
+
+• Hilsa never presses Submit. You review every application and submit it yourself.
+• Salary, work authorization, date of birth and voluntary self-identification answers are filled only from what you entered in your profile. They are never guessed and never sent to an AI model.
+• Hilsa never fills, reads or stores passwords or verification codes on employer sites. When a page asks for one, it stops and you enter it.
+• It runs only on job sites and job pages, and its agent works only in the tab it is driving. It does not read your LinkedIn profile, messages or feed, or any other site you visit — no email, social media, chat or shopping.
+• Your data is used only to run these features and is never sold.
+
+Full details: thetailorcv.com/privacy
+
+
+👤 ACCOUNT
+
+A TailorCV account is required. Free accounts include a limited number of tailored resumes and autofills; TailorCV Pro removes those limits.
+
+
+Hilsa is an independent product by TailorCV and is not affiliated with or endorsed by LinkedIn, Indeed, Workday or any other job site or employer named here.
+```
 
 ## Category
 
@@ -30,7 +79,7 @@ Productivity (or: Just for fun → not applicable; "Productivity" is the closest
 
 https://thetailorcv.com/privacy
 
-(Section 04, "Chrome Extension: TailorCV — AI Resume Optimizer", covers this extension specifically.)
+(Section 04, "Chrome Extension: Hilsa by TailorCV", covers this extension specifically.)
 
 ## Privacy practices tab — copy each field in order
 
@@ -57,7 +106,7 @@ The cookies permission is used only to read TailorCV's own CSRF-protection cooki
 ### downloads justification
 
 ```
-The downloads permission is used to save the resume PDF generated by TailorCV to the user's computer via Chrome's download API once the "Tailor & Download Resume" action finishes. It is not used for any other file operations.
+The downloads permission is used to save the resume or cover letter PDF that TailorCV generates for the job the user is viewing to the user's computer, via Chrome's download API, when the user asks for it. It is not used for any other file operations.
 ```
 
 ### Host permission justification (required: job boards, application systems, thetailorcv.com)
@@ -87,7 +136,7 @@ Used to follow the user's own application across tabs and pages: when the postin
 ### storage justification
 
 ```
-Stores the user's preferences and, for the duration of a browser session, the apply agent's progress in the tab it is driving (so it survives page changes). Nothing is synced or shared.
+Stores the user's preferences, a copy of their TailorCV application profile used to fill forms, and, for the duration of a browser session, the apply agent's progress in the tab it is driving (so it survives page changes). Nothing is synced or shared.
 ```
 
 ### Remote code use justification

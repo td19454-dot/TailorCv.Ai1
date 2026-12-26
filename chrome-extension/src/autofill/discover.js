@@ -1370,8 +1370,13 @@ function uploadGroupLabel(el) {
       // Gem names the block with plain text — <span>Resume *</span> — not a
       // label. Plain text only counts when it names a document itself, and
       // only inside this one-upload wrapper (the climb's bound above).
+      // Never the question's description, though: Ashby's "Additional
+      // Attachments" carries the hint "Cover Letter, Portfolio, Projects, etc",
+      // and read as the name it hid the real label and skipped the catch-all
+      // rule that decides whether the cover letter belongs there.
       if (!named) {
         named = Array.from(n.querySelectorAll('span, p, strong'))
+          .filter(e => !(e.closest && e.closest('[class*="description" i]')))
           .map(text).filter(t => t && t.length <= 60).find(t => documentSlotFor(t)) || '';
       }
       // Anything else is only trusted in the field's OWN wrapper: one level up

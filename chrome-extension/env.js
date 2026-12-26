@@ -26,7 +26,7 @@
 //     Windows — so the connection goes to a port nothing is listening on. Run
 //     uvicorn with --host 0.0.0.0, or set the URL below to 127.0.0.1.
 (function () {
-  var BASE_URL = 'http://127.0.0.1:8005';   // tcv:base-url
+  var BASE_URL = 'https://thetailorcv.com';   // tcv:base-url
 
   var self_ = typeof self !== 'undefined' ? self : window;
   self_.__TCV_ENV = { BASE_URL: BASE_URL };

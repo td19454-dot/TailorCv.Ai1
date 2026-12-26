@@ -285,6 +285,7 @@ export function renderResults(body, result, ctx, handlers) {
   // Only a local run can highlight: the fields of an embedded form are not in
   // this document, so the frame highlights its own when it fills them.
   if (decisions.length && decisions[0].row) highlight(decisions);
+  offerToRemember(body, result, handlers);
 }
 
 /**
