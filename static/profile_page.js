@@ -259,6 +259,19 @@
     }
   });
 
+  // Salary fields: currency + amount + period (static/salary_field.js). The
+  // country saved under Address picks the currency to start with.
+  if (window.TCV_SALARY) {
+    each(form.querySelectorAll("[data-sal-for]"), function (box) {
+      window.TCV_SALARY.mount(box, {
+        hidden: form.elements[box.getAttribute("data-sal-for")],
+        defaultCurrency: function () {
+          return window.TCV_SALARY.currencyFor(form.elements.country ? form.elements.country.value : "");
+        }
+      });
+    });
+  }
+
   // ── reading and writing a card's fields ────────────────────
 
   // The values under `root` (one card, or the whole form). Suggested values are
@@ -298,6 +311,11 @@
       }
       var el = form.elements[key];
       if (!el) return;
+      if (wrap.getAttribute("data-kind") === "salary") {
+        el.value = values[key] || "";
+        if (window.TCV_SALARY) window.TCV_SALARY.sync(el);
+        return;
+      }
       if (el.type === "checkbox") el.checked = !!values[key]; else el.value = values[key];
     });
   }
@@ -570,6 +588,8 @@
         value = el.value ? el.options[el.selectedIndex].text : "";
         // Empty EEO answers say what forms get instead ("Decline to self-identify").
         if (!el.value && el.options[0] && el.options[0].text !== "Not set") { value = el.options[0].text; muted = true; }
+      } else if (kind === "salary") {
+        value = window.TCV_SALARY ? window.TCV_SALARY.display(el.value) : (el.value || "").trim();
       } else if (kind === "date" && el.value) {
         var d = new Date(el.value + "T00:00:00");
         value = isNaN(d) ? el.value : d.toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });

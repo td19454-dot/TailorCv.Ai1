@@ -53,6 +53,7 @@ import {
 } from './match.js';
 import { countryOf, countryOption, countryShare, countryShapes, countryNamedIn } from './countries.js';
 import { pickSaved, pickSavedVariant } from './saved.js';
+import { salaryForField } from './salary.js';
 
 export const AUTOFILL_MIN = 0.8;
 export const SUGGEST_MIN = 0.5;
@@ -425,6 +426,14 @@ export function decide(rows, ctx, server, state) {
       // Yes / No, so it went back to the person on every Greenhouse form.
       let key = entry ? entry.key : '';
       let answer = stored;
+      // Salary: the stored currency + amount + period, shaped for this field —
+      // a number, a range option, or spelled out — or the person's to answer
+      // when only a conversion would fit (see salary.js).
+      if (key === 'expected_salary' || key === 'current_salary') {
+        const shaped = salaryForField(stored, row);
+        if (shaped && shaped.ask) return done(d, ASK, '', '', 0, shaped.ask);
+        if (shaped) answer = shaped.value;
+      }
       if (key === 'race_ethnicity' && isHispanicYesNoQuestion(row.label)) {
         const yesNo = hispanicYesNo(stored);
         if (yesNo === null) {
@@ -637,6 +646,9 @@ export function decide(rows, ctx, server, state) {
     // the model is never asked.
     if (entry && !storedValue && !PROSE_KEYS.has(entry.key)) {
       d.knownEmpty = true;
+      // The profile box this field reads: an answer the person types here also
+      // fills that box, if the server keeps it (profile_page.write_back_answers).
+      d.profileKey = entry.key;
       const recalled = answered[String(row.serverIndex != null ? row.serverIndex : position)];
       if (recalled && recalled.source === 'saved_answer' && String(recalled.value || '').trim()) {
         const value = coerce(recalled.value, row);

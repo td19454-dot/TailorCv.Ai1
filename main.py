@@ -95,7 +95,7 @@ import document_store
 import cover_letter_jobs
 import health_watch
 import skill_categories as skillcat
-from models import AtsLockedReport, BlogRating, GuestAtsScan, JobApplication, PasswordResetToken, PersonalityCard, Portfolio, ResumeOptimization, SavedResume, SignupVerificationCode, UsageRecord, User
+from models import AtsLockedReport, BlogRating, GuestAtsScan, JobApplication, PasswordResetToken, PersonalityCard, Portfolio, ResumeOptimization, SavedResume, SignupVerificationCode, UsageRecord, User, UserApplyProfile
 from sqlalchemy.exc import IntegrityError
 from schemas import ForgotPasswordRequest, ResetPasswordRequest, SignupCodeRequest, UserLogin, UserLoginVerify, UserSignup
 from routers.linkedin import router as linkedin_router
@@ -8527,6 +8527,10 @@ async def extension_profile(request: Request):
             "has_resume": bool(latest),
             "resume_title": latest.title if latest else None,
             "auto_add_skills": bool(getattr(user, "ext_auto_add_skills", False)),
+            # False until the user finishes or skips /onboarding (which saves the
+            # profile row): the extension then offers to set the profile up.
+            "onboarded": db.query(UserApplyProfile.id)
+                           .filter(UserApplyProfile.user_id == user_id).first() is not None,
         }
     finally:
         db.close()

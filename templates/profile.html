@@ -300,6 +300,11 @@
                                     </div>
                                 {% elif spec.kind == "readonly" %}
                                     <input id="{{ fid }}" value="{{ f.value }}" readonly class="pf-readonly">
+                                {% elif spec.kind == "salary" %}
+                                    {# Currency + amount + period (static/salary_field.js); saved as
+                                       "INR 1800000 per year" from this hidden box. #}
+                                    <input type="hidden" id="{{ fid }}" name="{{ spec.key }}" value="{{ f.value }}">
+                                    <div class="pf-sal" data-sal-for="{{ spec.key }}"></div>
                                 {% elif spec.kind == "date" %}
                                     <input type="date" id="{{ fid }}" name="{{ spec.key }}" value="{{ f.value }}"
                                            max="{{ today_iso }}">
@@ -369,7 +374,8 @@
       window.TAILORCV_FIELD_OPTIONS = {{ field_options | tojson }};
       window.TAILORCV_SKILL_GROUPS = {{ (skill_groups or []) | tojson }};
     </script>
-    <script src="/static/profile_page.js?v=28" defer></script>
+    <script src="/static/salary_field.js?v=2" defer></script>
+    <script src="/static/profile_page.js?v=29" defer></script>
     <script src="/static/profile_extension.js?v=3" defer></script>
     <script>
     // The same drifting waves as the Make CV page (templates/modify_cv.html),

@@ -92,6 +92,9 @@
   // True only while renderNoBaseResume() is on screen — lets reopening the
   // panel (togglePanel) recheck without disturbing an in-progress login form.
   let noBaseResumeShown = false;
+  // False until the user finishes or skips /onboarding (the server's
+  // `onboarded`): the panel then offers to set the profile up.
+  let profileOnboarded = true;
   let manualJd = '';   // set when the user pastes or selects the JD themselves
   let lockSvgEl = null;
   let lockLoopTimer = null;
@@ -1644,6 +1647,13 @@
     });
   }
 
+  // The one-time profile setup. The cached profile is dropped first, so the
+  // panel asks again (and stops offering setup) once the user is back.
+  function openOnboarding() {
+    sendMessage({ type: 'PROFILE_REFRESH' });
+    window.open(`${BASE_URL}/onboarding`, '_blank');
+  }
+
   function renderNoBaseResume() {
     currentView = 'blocked';
     body.innerHTML = `
@@ -1670,13 +1680,19 @@
           </svg>
         </div>
       </div>
+      ${profileOnboarded ? `
       <div class="tcv-msg tcv-empty-msg">No base resume set yet.</div>
-      <a class="tcv-btn tcv-btn-start tcv-btn-link" href="${BASE_URL}/extension#ext-base-resume" target="_blank">Set one up on TailorCV →</a>
+      <a class="tcv-btn tcv-btn-start tcv-btn-link" href="${BASE_URL}/extension#ext-base-resume" target="_blank">Set one up on TailorCV →</a>` : `
+      <div class="tcv-msg tcv-empty-msg">Set up your profile to start. Upload your resume and we fill in the rest.</div>
+      <a class="tcv-btn tcv-btn-start tcv-btn-link" href="${BASE_URL}/onboarding" target="_blank" id="tcvSetupProfileLink">Set up my profile →</a>`}
       <a class="tcv-link tcv-retry-link" href="#" id="tcvNoResumeRetry">Already set one up? Retry</a>
     `;
     noBaseResumeShown = true;
-    body.querySelector('#tcvNoResumeRetry').addEventListener('click', (e) => {
+    const setup = body.querySelector('#tcvSetupProfileLink');
+    if (setup) setup.addEventListener('click', () => { sendMessage({ type: 'PROFILE_REFRESH' }); });
+    body.querySelector('#tcvNoResumeRetry').addEventListener('click', async (e) => {
       e.preventDefault();
+      if (!profileOnboarded) await sendMessage({ type: 'PROFILE_REFRESH' });
       refreshFull({ fresh: true });
     });
   }
@@ -1773,6 +1789,11 @@
           </div>
         </div>
       </div>
+      ${profileOnboarded ? '' : `
+      <div class="tcv-af-note tcv-af-setup">
+        Set up your profile once (about 5 minutes) — autofill answers every
+        application from it. <a href="#" id="tcvAfSetupProfile">Set up profile →</a>
+      </div>`}
       ${hasForm() ? `
       <button class="tcv-btn tcv-btn-start tcv-btn-cta" id="tcvAfFillBtn">Autofill this application <span aria-hidden="true">▸</span></button>` : `
       <button class="tcv-btn tcv-btn-start tcv-btn-cta" id="tcvStartAppBtn">Start Application <span aria-hidden="true">▸</span></button>`}
@@ -1833,6 +1854,8 @@
     const startBtn = body.querySelector('#tcvStartAppBtn');
     if (startBtn) startBtn.addEventListener('click', () => startApplication());
     mountResumeToggle(fillBtn || startBtn);
+    const setupLink = body.querySelector('#tcvAfSetupProfile');
+    if (setupLink) setupLink.addEventListener('click', (e) => { e.preventDefault(); openOnboarding(); });
 
 
     // Both actions run off the same JD and the same stored base resume, so the cover
@@ -2733,6 +2756,7 @@
       onAgentContinue: agentPaused ? () => agentContinue() : null,
       onTailor: () => renderTailorForApplication(),
       onOpenProfile: () => window.open(PROFILE_URL, '_blank'),
+      onSetupProfile: profileOnboarded ? null : () => openOnboarding(),
       onUpgrade: () => window.open(`${BASE_URL}/#pricing`, '_blank'),
     }, { page });
     mountResumeToggle(body.querySelector(agentPaused ? '#tcvAfAgentContinueBtn' : '#tcvAfFillBtn')
@@ -4361,6 +4385,7 @@
     accountBtn.textContent = email.trim().charAt(0).toUpperCase() || '?';
     accountBtn.classList.add('tcv-visible');
     setAutoSkillsSwitch(!!profileRes.data.auto_add_skills);
+    profileOnboarded = profileRes.data.onboarded !== false;
     if (typeof window.__tcvIdentify === 'function') window.__tcvIdentify(profileRes.data.id);
 
     // Login confirmed: let the lock finish unlocking (green tick) while the

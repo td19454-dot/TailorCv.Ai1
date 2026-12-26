@@ -1959,7 +1959,8 @@ test('a current salary has no profile field: asked here, never sent to the model
   }
   // An expected salary has its profile field: filled from it, or pointed at it.
   const expected = 'Please confirm your expected annual base salary? (INR) *';
-  eq(ask(expected).value, '12 LPA');
+  // The stored salary shaped for the box (salary.js): one naming INR takes the number.
+  eq(ask(expected).value, '1200000');
   const empty = p.decide([field(expected, { required: true })], { answerBank: { full_name: 'A B' }, hasResume: true }, null, null)[0];
   eq(empty.action, p.PROFILE, empty.reason);
   ok(/salary expectation/.test(empty.reason), empty.reason);
@@ -1977,13 +1978,14 @@ test('a current salary on the profile fills current-salary questions, and never 
     const d = one(label);
     eq(d.sensitive, 'salary', label);
     eq(d.action, p.FILL, `${label} -> ${d.action}: ${d.reason}`);
-    eq(d.value, '8 LPA', label);
+    // Shaped for the box (salary.js): a number where the label names INR or CTC, else spelled out.
+    eq(d.value, /\(INR\)|\bCTC\b/.test(label) ? '800000' : '₹8,00,000 per year (8 LPA)', label);
     eq(d.source, 'profile', label);
     eq(p.fieldsForServer([d]).length, 0, `${label}: not sent to the model`);
   }
   for (const label of ['Please confirm your expected annual base salary? (INR) *', 'Desired salary', 'What is your expected CTC?',
                        'What are your salary expectations?', 'Expected compensation']) {
-    eq(one(label).value, '12 LPA', label);
+    eq(one(label).value, /\(INR\)|\bCTC\b/.test(label) ? '1200000' : '₹12,00,000 per year (12 LPA)', label);
   }
   // Only a current salary saved: an expected-salary question is not given it.
   const onlyCurrent = p.decide([field('Desired salary', { required: true })],

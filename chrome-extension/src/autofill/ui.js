@@ -173,6 +173,11 @@ export function renderReady(body, form, ctx, handlers, extra) {
           No fields found on this step yet. If a section opens with <b>Add</b>
           (Work Experience, Education), open it first, then autofill this page.
         </div>` : ''}
+      ${handlers.onSetupProfile ? `
+        <div class="tcv-af-note tcv-af-setup">
+          Set up your profile once (about 5 minutes) — autofill answers every
+          application from it. <a href="#" id="tcvAfSetupProfile">Set up profile →</a>
+        </div>` : ''}
       ${quotaOut ? `
         <div class="tcv-af-note">
           You've used your free autofills. <a href="#" id="tcvAfUpgrade">Upgrade to Pro →</a>
@@ -202,6 +207,7 @@ export function renderReady(body, form, ctx, handlers, extra) {
   const tailor = body.querySelector('#tcvAfTailorBtn');
   if (tailor) tailor.addEventListener('click', (e) => { e.preventDefault(); handlers.onTailor(); });
   bindLink(body, '#tcvAfProfileLink', handlers.onOpenProfile);
+  bindLink(body, '#tcvAfSetupProfile', handlers.onSetupProfile);
   bindLink(body, '#tcvAfUpgrade', handlers.onUpgrade);
 }
 
@@ -554,7 +560,8 @@ function offerToRemember(body, result, handlers) {
       ? await handlers.onRemember(learnable)
       : await rememberAnswers(learnable);
     if (res && res.saved) {
-      btn.textContent = `✓ Saved ${res.saved}`;
+      const toProfile = (res.profile_filled || []).length;
+      btn.textContent = `✓ Saved ${res.saved}` + (toProfile ? ` · ${toProfile} to your profile` : '');
       return;
     }
     btn.textContent = 'Could not save';

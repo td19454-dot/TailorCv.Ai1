@@ -762,7 +762,8 @@ async def save_apply_answers(request: Request, payload: ApplyAnswersRequest):
     try:
         user = _require_user(request, db)
         items = [
-            {"question": a.question.strip(), "answer": a.answer.strip(), "options": a.options}
+            {"question": a.question.strip(), "answer": a.answer.strip(), "options": a.options,
+             "profile_key": a.profile_key.strip()}
             for a in (payload.answers or [])
             if a.question.strip() and a.answer.strip()
         ]
@@ -777,8 +778,13 @@ async def save_apply_answers(request: Request, payload: ApplyAnswersRequest):
         embeddings = {
             i["question"]: v for i, v in zip(kept, vectors) if v
         }
-        saved = qa_store.upsert_answers(db, user.id, kept, embeddings)
-        return {"ok": True, "saved": saved, "rejected": rejected}
+        saved = qa_store.upsert_answers(
+            db, user.id, [{k: i[k] for k in ("question", "answer", "options")} for i in kept], embeddings)
+        # The answer also fills the profile's own box when that box is empty, so
+        # the next form gets it from the profile whatever its wording.
+        from routers.profile_page import write_back_answers
+        profile_filled = write_back_answers(db, user.id, kept)
+        return {"ok": True, "saved": saved, "rejected": rejected, "profile_filled": profile_filled}
     finally:
         db.close()
 

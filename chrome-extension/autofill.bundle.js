@@ -1769,14 +1769,14 @@ what when where which who will with would you your now future
         if (res) quietWaits.push(res);
       },
       summary() {
-        const round = (ms) => Math.round(ms || 0);
+        const round2 = (ms) => Math.round(ms || 0);
         const out = {};
-        for (const k of Object.keys(phases)) out[k] = round(phases[k]);
+        for (const k of Object.keys(phases)) out[k] = round2(phases[k]);
         return {
-          totalMs: round(now() - start),
+          totalMs: round2(now() - start),
           phases: out,
-          quietWaits: quietWaits.map((q) => ({ ms: round(q.ms), capped: !!q.capped })),
-          slowFields: fields.slice().sort((a, b) => b.ms - a.ms).slice(0, 5).map((f) => ({ label: f.label || "", kind: f.kind || "", ms: round(f.ms), outcome: f.outcome || "" }))
+          quietWaits: quietWaits.map((q) => ({ ms: round2(q.ms), capped: !!q.capped })),
+          slowFields: fields.slice().sort((a, b) => b.ms - a.ms).slice(0, 5).map((f) => ({ label: f.label || "", kind: f.kind || "", ms: round2(f.ms), outcome: f.outcome || "" }))
         };
       },
       now
@@ -3832,6 +3832,179 @@ Zimbabwe|Zimbabwean
     return null;
   }
 
+  // src/autofill/salary.js
+  var CODES = new Set("AED AFN ALL AMD AOA ARS AUD AWG AZN BAM BBD BDT BHD BIF BMD BND BOB BRL BSD BTN BWP BYN BZD CAD CDF CHF CLP CNY COP CRC CUP CVE CZK DJF DKK DOP DZD EGP ERN ETB EUR FJD FKP GBP GEL GHS GIP GMD GNF GTQ GYD HKD HNL HTG HUF IDR ILS INR IQD IRR ISK JMD JOD JPY KES KGS KHR KMF KPW KRW KWD KYD KZT LAK LBP LKR LRD LSL LYD MAD MDL MGA MKD MMK MNT MOP MRU MUR MVR MWK MXN MYR MZN NAD NGN NIO NOK NPR NZD OMR PAB PEN PGK PHP PKR PLN PYG QAR RON RSD RUB RWF SAR SBD SCR SDG SEK SGD SHP SLE SOS SRD SSP STN SVC SYP SZL THB TJS TMT TND TOP TRY TTD TWD TZS UAH UGX USD UYU UZS VES VND VUV WST XAF XCD XCG XOF XPF YER ZAR ZMW ZWG".split(" "));
+  var DOLLARS = /* @__PURE__ */ new Set([
+    "USD",
+    "CAD",
+    "AUD",
+    "SGD",
+    "HKD",
+    "NZD",
+    "TWD",
+    "MXN",
+    "BSD",
+    "BBD",
+    "BZD",
+    "BMD",
+    "BND",
+    "FJD",
+    "GYD",
+    "JMD",
+    "KYD",
+    "LRD",
+    "NAD",
+    "SBD",
+    "SRD",
+    "TTD",
+    "XCD"
+  ]);
+  var CANON_RE = /^([A-Z]{3}) (\d+(?:\.\d+)?) per (year|month|hour)$/;
+  var MARKS = [
+    [/\bus\$|\busd\b|\bus dollars?\b/i, "USD"],
+    [/\bc\$|\bca\$|\bcad\b/i, "CAD"],
+    [/\ba\$|\bau\$|\baud\b/i, "AUD"],
+    [/\bs\$|\bsgd\b/i, "SGD"],
+    [/\bhk\$|\bhkd\b/i, "HKD"],
+    [/\bnz\$|\bnzd\b/i, "NZD"],
+    [/₹|\brs\.?(?=\s|\d|$)|\binr\b|\brupees?\b|\blpa\b|\blakhs?\b|\blacs?\b|\bcrores?\b|\bctc\b/i, "INR"],
+    [/€|\beur\b|\beuros?\b/i, "EUR"],
+    [/£|\bgbp\b|\bpounds?\b/i, "GBP"],
+    [/\bcn¥|\brmb\b|\byuan\b|\bcny\b/i, "CNY"],
+    [/¥|\byen\b|\bjpy\b/i, "JPY"],
+    [/\baed\b|\bdirhams?\b/i, "AED"],
+    [/₩|\bkrw\b|\bwon\b/i, "KRW"],
+    [/₱|\bphp\b|\bpesos? \(ph\)/i, "PHP"],
+    [/₦|\bngn\b|\bnaira\b/i, "NGN"],
+    [/\$/, "USD"]
+  ];
+  var RANGE_RE = /\d\s*[kKlLmM]?\s*(?:-|–|—|\bto\b)\s*\d/;
+  var AMOUNT_RE = /(\d+(?:\.\d+)?)\s*(k\b|m\b|mn\b|million\b|l\b|lpa\b|lakhs?\b|lacs?\b|cr\b|crores?\b)?/i;
+  function currencyIn(text) {
+    const code = String(text).match(/\b([A-Z]{3})\b/);
+    if (code && CODES.has(code[1])) return code[1];
+    for (const [re, cur] of MARKS) if (re.test(text)) return cur;
+    return "";
+  }
+  function scaled(n, unit) {
+    const u = String(unit || "").toLowerCase();
+    if (u === "k") return n * 1e3;
+    if (u === "m" || u === "mn" || u === "million") return n * 1e6;
+    if (/^(l|lpa|lakhs?|lacs?)$/.test(u)) return n * 1e5;
+    if (/^(cr|crores?)$/.test(u)) return n * 1e7;
+    return n;
+  }
+  function parseSalary(text) {
+    const t = String(text == null ? "" : text).trim();
+    if (!t) return null;
+    const m = t.match(CANON_RE);
+    if (m && CODES.has(m[1])) return { cur: m[1], amount: +m[2], period: m[3] };
+    let cur = currencyIn(t);
+    if (RANGE_RE.test(t)) return null;
+    const n = t.replace(/(\d),(?=\d)/g, "$1").match(AMOUNT_RE);
+    if (!n) return null;
+    const unit = (n[2] || "").toLowerCase();
+    const amount = scaled(+n[1], unit);
+    if (/^(l|lpa|lakhs?|lacs?|cr|crores?)$/.test(unit)) cur = cur || "INR";
+    if (!(amount > 0)) return null;
+    const period = /\b(per\s*month|monthly|\/\s*month|\/\s*mo\b|p\.?\s?m\.?\b|a month)\b/i.test(t) ? "month" : /\b(per\s*hour|hourly|\/\s*h(ou)?r\b|an hour)\b/i.test(t) ? "hour" : "year";
+    return { cur, amount: Math.round(amount * 100) / 100, period };
+  }
+  function periodAsked(text) {
+    if (/\b(per\s*hour|hourly|\/\s*h(ou)?r\b|hour rate|hourly rate)\b/i.test(text)) return "hour";
+    if (/\b(per\s*month|monthly|\/\s*month|p\.?\s?m\.?\b|month)\b/i.test(text)) return "month";
+    if (/\b(per\s*annum|p\.?\s?a\.?\b|annual|annually|yearly|per\s*year|\/\s*year|lpa|ctc)\b/i.test(text)) return "year";
+    return "";
+  }
+  function currencyAsked(text) {
+    const t = String(text || "");
+    const code = t.match(/\b([A-Z]{3})\b/);
+    if (code && CODES.has(code[1])) return code[1];
+    for (const [re, cur] of MARKS) {
+      if (!re.test(t)) continue;
+      return cur === "USD" && !/\bus\$|\busd\b|\bus dollars?\b/i.test(t) ? "DOLLAR" : cur;
+    }
+    return "";
+  }
+  function unitAsked(text) {
+    if (/\b(lpa|lakhs?|lacs?)\b/i.test(text)) return 1e5;
+    if (/\bin\s*(thousands|k)\b|\('000\)|\bk\s*\)|\(k\)/i.test(text)) return 1e3;
+    return 1;
+  }
+  function inPeriod(amount, from, to) {
+    if (from === to) return amount;
+    if (from === "year" && to === "month") return amount / 12;
+    if (from === "month" && to === "year") return amount * 12;
+    return null;
+  }
+  var round = (n) => Math.round(n * 100) / 100;
+  function phrase(cur, amount, period) {
+    let money;
+    try {
+      money = new Intl.NumberFormat(cur === "INR" ? "en-IN" : "en-US", {
+        style: "currency",
+        currency: cur,
+        currencyDisplay: "narrowSymbol",
+        maximumFractionDigits: amount % 1 ? 2 : 0
+      }).format(amount);
+    } catch (e) {
+      money = `${cur} ${amount}`;
+    }
+    const per = period === "month" ? "per month" : period === "hour" ? "per hour" : "per year";
+    if (cur === "INR" && period === "year" && amount >= 1e5) return `${money} ${per} (${round(amount / 1e5)} LPA)`;
+    return `${money} ${per} (${cur})`;
+  }
+  function optionRange(label) {
+    const t = String(label || "").replace(/(\d),(?=\d)/g, "$1");
+    const lakhs = /\b(lpa|lakhs?|lacs?)\b/i.test(t);
+    const nums = [];
+    const re = /(\d+(?:\.\d+)?)\s*(k\b|m\b|mn\b|million\b|l\b|lpa\b|lakhs?\b|lacs?\b|cr\b|crores?\b)?/gi;
+    let m;
+    while (m = re.exec(t)) {
+      let v = scaled(+m[1], m[2]);
+      if (!m[2] && lakhs && +m[1] < 1e3) v = +m[1] * 1e5;
+      nums.push(v);
+    }
+    if (!nums.length) return null;
+    if (/\b(under|below|less than|up to|upto|<)\b|^</i.test(t)) return [0, nums[0]];
+    if (/\b(above|over|more than|greater than|and above|or more)\b|\+\s*$|>/i.test(t)) return [nums[0], Infinity];
+    if (nums.length >= 2) return [Math.min(nums[0], nums[1]), Math.max(nums[0], nums[1])];
+    return null;
+  }
+  function salaryForField(stored, row) {
+    const s = parseSalary(stored);
+    if (!s || !s.cur) return null;
+    const label = String(row && row.label || "");
+    const hints = row && row.hints || {};
+    const options = (row && row.options || []).map((o) => typeof o === "string" ? o : o && o.label || "").filter(Boolean);
+    const context = `${label} ${hints.placeholder || ""}`;
+    let asked = currencyAsked(context);
+    if (!asked && options.length) {
+      const seen = new Set(options.map(currencyAsked).filter(Boolean));
+      if (seen.size === 1) asked = [...seen][0];
+    }
+    if (asked && asked !== s.cur && !(asked === "DOLLAR" && DOLLARS.has(s.cur))) {
+      const shown = asked === "DOLLAR" ? "dollars" : asked;
+      return { ask: `this form asks in ${shown}; your salary is saved in ${s.cur} \u2014 type it here` };
+    }
+    const wanted = periodAsked(`${context} ${options.join(" ")}`) || (s.period === "hour" ? "hour" : "year");
+    const amount = inPeriod(s.amount, s.period, wanted);
+    if (amount === null) {
+      return { ask: `this form asks ${wanted === "hour" ? "per hour" : "per " + wanted}; your salary is saved per ${s.period} \u2014 type it here` };
+    }
+    if (options.length) {
+      const ranges = options.map((o) => ({ o, r: optionRange(o) })).filter((x) => x.r);
+      if (ranges.length < 2) return null;
+      const hit = ranges.find((x) => amount >= x.r[0] && amount < x.r[1]) || ranges.find((x) => amount === x.r[1]);
+      return hit ? { value: hit.o } : { ask: "none of the ranges here fit your saved salary \u2014 choose your answer" };
+    }
+    const unit = unitAsked(context);
+    const bare = String(round(amount / unit));
+    const numeric = hints.type === "number" || hints.inputmode === "numeric" || hints.inputmode === "decimal" || hints.pattern && /\\d|\[0-9\]/.test(hints.pattern);
+    if (numeric || asked || unit !== 1) return { value: bare };
+    return { value: phrase(s.cur, round(amount), wanted) };
+  }
+
   // src/autofill/plan.js
   var AUTOFILL_MIN = 0.8;
   var SUGGEST_MIN = 0.5;
@@ -4058,6 +4231,11 @@ Zimbabwe|Zimbabwean
         }
         let key = entry2 ? entry2.key : "";
         let answer = stored;
+        if (key === "expected_salary" || key === "current_salary") {
+          const shaped = salaryForField(stored, row);
+          if (shaped && shaped.ask) return done(d, ASK, "", "", 0, shaped.ask);
+          if (shaped) answer = shaped.value;
+        }
         if (key === "race_ethnicity" && isHispanicYesNoQuestion(row.label)) {
           const yesNo = hispanicYesNo(stored);
           if (yesNo === null) {
@@ -4207,6 +4385,7 @@ Zimbabwe|Zimbabwean
       }
       if (entry && !storedValue && !PROSE_KEYS.has(entry.key)) {
         d.knownEmpty = true;
+        d.profileKey = entry.key;
         const recalled = answered[String(row.serverIndex != null ? row.serverIndex : position)];
         if (recalled && recalled.source === "saved_answer" && String(recalled.value || "").trim()) {
           const value = coerce(recalled.value, row);
@@ -8053,8 +8232,8 @@ ${lines.join("\n")}`;
       rows = panelRows(panel);
     }
     const tried = /* @__PURE__ */ new Set();
-    for (let round = 0; round < (spec.cascades ? 3 : 1); round++) {
-      if (round) {
+    for (let round2 = 0; round2 < (spec.cascades ? 3 : 1); round2++) {
+      if (round2) {
         await sleep(TIMING.settleMs + 300);
         rows = panelRows(panel);
       }
@@ -8409,7 +8588,13 @@ ${lines.join("\n")}`;
       const autocomplete = d.row.hints && d.row.hints.autocomplete || "";
       if (/^cc-|one-time-code/.test(autocomplete)) continue;
       if (!questionSignature(d.label)) continue;
-      out.push({ key: d.key, question: d.label, answer: value, options: optionLabels(d) });
+      out.push({
+        key: d.key,
+        question: d.label,
+        answer: value,
+        options: optionLabels(d),
+        profile_key: d.profileKey || ""
+      });
     }
     return out;
   }
@@ -8901,7 +9086,7 @@ ${lines.join("\n")}`;
       const held = heldNow(d);
       return held === "empty" || held === "changed";
     });
-    for (let round = 0; round < REFILL_ROUNDS; round++) {
+    for (let round2 = 0; round2 < REFILL_ROUNDS; round2++) {
       const lost = emptied();
       if (!lost.length) return;
       console.info(
@@ -9408,9 +9593,19 @@ ${lines.join("\n")}`;
       decision.reason = outcomeReason(decision);
     }
     if (remember && result.ok && storable(decision.label, decision.sensitive, decision.employer) && !isNeverFill(decision.label) && !looksSecret(decision.value)) {
-      await send({ type: "AF_SAVE_ANSWERS", payload: { answers: [
-        { question: decision.label, answer: decision.value, options: optionLabels(decision) }
+      const res = await send({ type: "AF_SAVE_ANSWERS", payload: { answers: [
+        {
+          question: decision.label,
+          answer: decision.value,
+          options: optionLabels(decision),
+          profile_key: decision.profileKey || ""
+        }
       ] } });
+      const filled = res && res.data && res.data.profile_filled || [];
+      if (decision.profileKey && filled.includes(decision.profileKey)) {
+        decision.reason = "you answered this \xB7 saved to your profile";
+        await saveState();
+      }
     }
     return result;
   }
@@ -9419,7 +9614,12 @@ ${lines.join("\n")}`;
     return options.map((o) => typeof o === "string" ? o : o && o.label || "").filter(Boolean).slice(0, 300);
   }
   async function rememberAnswers(items) {
-    const answers = (items || []).filter((i) => i && i.question && i.answer).map((i) => ({ question: i.question, answer: i.answer, options: i.options || [] })).slice(0, 25);
+    const answers = (items || []).filter((i) => i && i.question && i.answer).map((i) => ({
+      question: i.question,
+      answer: i.answer,
+      options: i.options || [],
+      profile_key: i.profile_key || ""
+    })).slice(0, 25);
     if (!answers.length) return { saved: 0 };
     const res = await send({ type: "AF_SAVE_ANSWERS", payload: { answers } });
     if (res && res.data) return res.data;
@@ -9576,6 +9776,11 @@ ${lines.join("\n")}`;
           No fields found on this step yet. If a section opens with <b>Add</b>
           (Work Experience, Education), open it first, then autofill this page.
         </div>` : ""}
+      ${handlers.onSetupProfile ? `
+        <div class="tcv-af-note tcv-af-setup">
+          Set up your profile once (about 5 minutes) \u2014 autofill answers every
+          application from it. <a href="#" id="tcvAfSetupProfile">Set up profile \u2192</a>
+        </div>` : ""}
       ${quotaOut ? `
         <div class="tcv-af-note">
           You've used your free autofills. <a href="#" id="tcvAfUpgrade">Upgrade to Pro \u2192</a>
@@ -9605,6 +9810,7 @@ ${lines.join("\n")}`;
       handlers.onTailor();
     });
     bindLink(body, "#tcvAfProfileLink", handlers.onOpenProfile);
+    bindLink(body, "#tcvAfSetupProfile", handlers.onSetupProfile);
     bindLink(body, "#tcvAfUpgrade", handlers.onUpgrade);
   }
   function bindLink(body, selector, fn) {

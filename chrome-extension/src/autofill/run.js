@@ -247,7 +247,8 @@ export function learnableAnswers(decisions) {
     const autocomplete = (d.row.hints && d.row.hints.autocomplete) || '';
     if (/^cc-|one-time-code/.test(autocomplete)) continue;
     if (!questionSignature(d.label)) continue;
-    out.push({ key: d.key, question: d.label, answer: value, options: optionLabels(d) });
+    out.push({ key: d.key, question: d.label, answer: value, options: optionLabels(d),
+               profile_key: d.profileKey || '' });
   }
   return out;
 }
@@ -1651,9 +1652,15 @@ export async function answerField(decision, value, remember) {
   if (remember && result.ok
       && storable(decision.label, decision.sensitive, decision.employer)
       && !isNeverFill(decision.label) && !looksSecret(decision.value)) {
-    await send({ type: 'AF_SAVE_ANSWERS', payload: { answers: [
-      { question: decision.label, answer: decision.value, options: optionLabels(decision) },
+    const res = await send({ type: 'AF_SAVE_ANSWERS', payload: { answers: [
+      { question: decision.label, answer: decision.value, options: optionLabels(decision),
+        profile_key: decision.profileKey || '' },
     ] } });
+    const filled = (res && res.data && res.data.profile_filled) || [];
+    if (decision.profileKey && filled.includes(decision.profileKey)) {
+      decision.reason = 'you answered this · saved to your profile';
+      await saveState();
+    }
   }
   return result;
 }
@@ -1669,7 +1676,8 @@ function optionLabels(d) {
 export async function rememberAnswers(items) {
   const answers = (items || [])
     .filter(i => i && i.question && i.answer)
-    .map(i => ({ question: i.question, answer: i.answer, options: i.options || [] }))
+    .map(i => ({ question: i.question, answer: i.answer, options: i.options || [],
+                 profile_key: i.profile_key || '' }))
     .slice(0, 25);
   if (!answers.length) return { saved: 0 };
   const res = await send({ type: 'AF_SAVE_ANSWERS', payload: { answers } });

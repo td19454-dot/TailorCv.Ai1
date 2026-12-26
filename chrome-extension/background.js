@@ -608,6 +608,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
         sendResponse({ id });
 
+      } else if (msg.type === 'PROFILE_REFRESH') {
+        // The user went to set up their profile: ask the server again next time.
+        await writeAuthCacheField('profile', null);
+        sendResponse({ ok: true });
+
       } else if (msg.type === 'GET_PROFILE') {
         const cached = await readAuthCache();
         if (cached && cached.profile) {
@@ -967,7 +972,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
         // A saved answer changes what the next form can be filled from.
         await clearAutofillContext();
-        sendResponse({ data: await res.json() });
+        const saved = await res.json();
+        // An answer written into the profile too: the cached profile is stale.
+        if (saved && Array.isArray(saved.profile_filled) && saved.profile_filled.length) {
+          await writeAuthCacheField('profile', null);
+        }
+        sendResponse({ data: saved });
 
       } else if (msg.type === 'AF_FORGET_ANSWER') {
         // The panel's Forget on a row filled from a saved answer: that kind of

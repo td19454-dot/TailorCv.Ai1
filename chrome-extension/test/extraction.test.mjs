@@ -54,8 +54,10 @@ function loadPage(html, url, withAutofill, opts) {
       case 'GET_PROFILE':
         if (options.loggedOut) return { error: 'Not logged in to TailorCV.' };
         return { data: { name: 'Ada Lovelace', email: 'ada@example.com',
-                         has_resume: true, auto_add_skills: false } };
+                         has_resume: true, auto_add_skills: false,
+                         ...(options.onboarded === false ? { onboarded: false } : {}) } };
       case 'GET_BASE_RESUME':
+        if (options.noBaseResume) return { data: { has_base_resume: false } };
         return { data: { has_base_resume: true, filename: 'ada.pdf' } };
       case 'GET_SKILL_MATCH': return { data: { score: 72 } };
       case 'AF_GET_CONTEXT':
@@ -475,7 +477,7 @@ function wireAutoApplyPage(page, opts = {}) {
         <input id="e1" type="text" aria-required="true"></div>` },
     { name: 'Application Questions', html: `<div data-automation-id="formField-email2"><label for="e2">Email Address<abbr>*</abbr></label>
         <input id="e2" type="text" aria-required="true"></div>${opts.blocker ? `
-      <div data-automation-id="formField-colour"><label for="q1">What is your favourite colour?<abbr>*</abbr></label>
+      <div data-automation-id="formField-colour"><label for="q1">${opts.blockerLabel || 'What is your favourite colour?'}<abbr>*</abbr></label>
         <input id="q1" type="text" aria-required="true"></div>` : ''}` },
     { name: 'Review', html: '<p>Review your application.</p>', submit: true },
   ];
@@ -722,6 +724,25 @@ test('Auto-apply: pauses on a required field it cannot fill, and Continue resume
     .flatMap(m => (m.payload && m.payload.answers) || []);
   ok(saved.some(a => /favourite colour/i.test(a.question) && a.answer === 'Blue'),
      `saved on Continue: ${JSON.stringify(saved)}`);
+});
+
+test('Auto-apply: an answer to a profile field the profile lacks is sent with its profile key', async () => {
+  const page = autoApplyPage();
+  const app = mountSteps(page, { blocker: true, blockerLabel: 'Notice period' });
+  await startAuto(page);
+  ok(await waitForText(page, /Auto-apply paused/, 60000), 'it pauses on the empty notice period');
+  ok(/not in your profile/i.test(page.document.getElementById('tailorcv-sidebar').textContent), 'saying it is not in the profile');
+  const q = page.document.getElementById('q1');
+  q.value = '30 days';
+  q.dispatchEvent(new page.window.Event('input', { bubbles: true }));
+  q.dispatchEvent(new page.window.Event('change', { bubbles: true }));
+  page.document.getElementById('tcvAfAutoContinue').click();
+  ok(await waitForText(page, /Ready to submit/, 60000), 'it carries on');
+  const saved = page.sent.filter(m => m.type === 'AF_SAVE_ANSWERS')
+    .flatMap(m => (m.payload && m.payload.answers) || []);
+  ok(saved.some(a => /notice period/i.test(a.question) && a.answer === '30 days' && a.profile_key === 'notice_period'),
+     `sent with profile_key: ${JSON.stringify(saved)}`);
+  eq(app.log.submit, 0);
 });
 
 test('Auto-apply: a required question the AI skipped is asked again with force, and the run goes on', async () => {
@@ -1309,6 +1330,45 @@ test('no paused run: the next step\'s card is as before, Autofill first', async 
   const fill = page.document.getElementById('tcvAfFillBtn');
   eq(fill.parentElement.querySelector('.tcv-btn').id, 'tcvAfFillBtn', 'Autofill leads');
   ok(fill.classList.contains('tcv-btn-cta'));
+});
+
+// A user who never set up their profile (/onboarding) is offered it on the
+// Autofill card, and the link drops the cached profile so the offer goes away
+// once they are back (Dec 2026).
+test('profile not set up: the Autofill card offers the one-time setup', async () => {
+  const page = loadPage(JSON_LD_PAGE.replace('</body>',
+    `<form id="careerform" class="apply-form">${SIGNUP_STEP}</form></body>`),
+    'https://careers.wipro.test/careers/apply?jobId=3172', true, { onboarded: false });
+  ok(await waitForText(page, /Autofill this application/, 10000));
+  const link = page.document.getElementById('tcvAfSetupProfile');
+  ok(link, 'setup offered');
+  const opened = [];
+  page.window.open = (url) => { opened.push(url); };
+  link.click();
+  await new Promise(r => setTimeout(r, 20));
+  ok(opened.some(u => /\/onboarding$/.test(u)), 'opens onboarding: ' + opened.join(','));
+  ok(page.sent.some(m => m.type === 'PROFILE_REFRESH'), 'cached profile dropped');
+});
+
+test('profile set up: no setup offer on the Autofill card', async () => {
+  const page = loadPage(JSON_LD_PAGE.replace('</body>',
+    `<form id="careerform" class="apply-form">${SIGNUP_STEP}</form></body>`),
+    'https://careers.wipro.test/careers/apply?jobId=3172', true);
+  ok(await waitForText(page, /Autofill this application/, 10000));
+  ok(!page.document.getElementById('tcvAfSetupProfile'));
+});
+
+test('new user with no resume and no profile: sent to onboarding, not the resume settings', async () => {
+  const page = loadPage(JSON_LD_PAGE, null, true, { onboarded: false, noBaseResume: true });
+  ok(await waitForText(page, /Set up your profile to start/, 10000));
+  const a = page.document.getElementById('tcvSetupProfileLink');
+  ok(a && /\/onboarding$/.test(a.getAttribute('href')));
+});
+
+test('set-up user with no resume still gets the resume settings link', async () => {
+  const page = loadPage(JSON_LD_PAGE, null, true, { noBaseResume: true });
+  ok(await waitForText(page, /No base resume set yet/, 10000));
+  ok(!page.document.getElementById('tcvSetupProfileLink'));
 });
 
 // The agent's fill drew Autofill's "AI is scanning this page" screen, which had

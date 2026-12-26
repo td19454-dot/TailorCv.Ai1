@@ -110,6 +110,10 @@ class QAAnswerItem(BaseModel):
     # choice: the answer is kept for that KIND of list (UserApplyQA.variants).
     # Bounded like AutofillField.options — a country list is ~250 rows.
     options: list[str] = Field(default_factory=list, max_length=300)
+    # The extension's field key when the field is one the profile has a box for
+    # ("notice_period"): the answer also fills that box if it is empty
+    # (profile_page.write_back_answers). Empty for any other question.
+    profile_key: str = Field(default="", max_length=60)
 
 
 class RunAnswersRequest(BaseModel):
