@@ -22,7 +22,7 @@ import { decide, summarize, fieldsForServer, ASK, FILL, SUGGEST, PROFILE, DOCUME
 import {
   runAutofill, resumeIfContinuing, nextPage, clearState, getState,
   watchUserEdits, stopWatchingUserEdits, answerField, learnableAnswers, rememberAnswers, forgetSaved,
-  pageBlockers, waitForQuiet, forceAnswers,
+  pageBlockers, pageRecord, waitForQuiet, forceAnswers, requestStop,
 } from './autofill/run.js';
 import { press } from './autofill/tiles.js';
 import * as ui from './autofill/ui.js';
@@ -91,6 +91,10 @@ async function handleFrameMessage(msg) {
             ats: form.ats }
         : { found: false };
     }
+    // The agent's Stop, for a fill running in this frame (AF_FRAME_APPLY).
+    case 'AF_FRAME_STOP':
+      requestStop();
+      return { ok: true };
     case 'AF_FRAME_APPLY': {
       const result = await runAutofill(msg.ctx, null);
       lastRunDecisions = result.decisions || [];
@@ -102,7 +106,16 @@ async function handleFrameMessage(msg) {
         opaqueHosts: result.opaqueHosts,
         serverError: result.serverError,
         timing: result.timing,
+        resumeUsed: result.resumeUsed,
+        resumeFallback: result.resumeFallback,
         decisions: lastRunDecisions.map(serializeDecision),
+        // Read here, where the fields are: the copies above have no element,
+        // so the top frame's pageBlockers saw none and the agent called an
+        // embedded form with an empty required question filled (Databricks,
+        // Dec 2026). After the resume pass, which the run itself makes.
+        blockers: pageBlockers(lastRunDecisions).map(b => ({
+          label: b.label, reason: b.reason, index: lastRunDecisions.indexOf(b.decision),
+        })),
         learnable: learnableAnswers(lastRunDecisions).map(l => ({
           key: l.key, question: l.question, answer: l.answer,
         })),
@@ -162,8 +175,10 @@ if (!globalThis.__tcvAutofill) {
     watchUserEdits,
     stopWatchingUserEdits,
     pageBlockers,
+    pageRecord,
     waitForQuiet,
     forceAnswers,
+    requestStop,
     press,
 
     // Inspection, for the panel and for debugging a page by hand.
@@ -274,7 +289,11 @@ async function selfTest() {
 
 // Sub-frames answer messages and do nothing else. The top frame's listener lives
 // in content.js, alongside the rest of the panel's messaging.
-if (!isTopFrame && globalThis.chrome && globalThis.chrome.runtime) {
+// Once per frame: the bundle can load twice in one (Chrome's job-page
+// registration and the agent's own injection, src/agent/access.js), and a
+// second listener would run every fill twice.
+if (!isTopFrame && globalThis.chrome && globalThis.chrome.runtime && !globalThis.__tcvFrameListening) {
+  globalThis.__tcvFrameListening = true;
   globalThis.chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (!msg || !String(msg.type || '').startsWith('AF_')) return undefined;
     handleFrameMessage(msg).then(res => sendResponse(res || {}));

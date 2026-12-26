@@ -173,10 +173,18 @@ export function renderReady(body, form, ctx, handlers, extra) {
           No fields found on this step yet. If a section opens with <b>Add</b>
           (Work Experience, Education), open it first, then autofill this page.
         </div>` : ''}
+      ${handlers.onSetupProfile ? `
+        <div class="tcv-af-note tcv-af-setup">
+          Set up your profile once (about 5 minutes) — autofill answers every
+          application from it. <a href="#" id="tcvAfSetupProfile">Set up profile →</a>
+        </div>` : ''}
       ${quotaOut ? `
         <div class="tcv-af-note">
           You've used your free autofills. <a href="#" id="tcvAfUpgrade">Upgrade to Pro →</a>
-        </div>` : `
+        </div>` : handlers.onAgentContinue ? `
+        <button class="tcv-btn tcv-btn-start tcv-btn-cta" id="tcvAfAgentContinueBtn">Continue with agent <span aria-hidden="true">▸</span></button>
+        <button class="tcv-btn tcv-btn-outline-accent" id="tcvAfFillBtn">${page > 1
+          ? 'Autofill this page' : 'Autofill this application'}</button>` : `
         <button class="tcv-btn tcv-btn-start tcv-btn-cta" id="tcvAfFillBtn">${page > 1
           ? 'Autofill this page' : 'Autofill this application'} <span aria-hidden="true">▸</span></button>
         ${handlers.onAgent && !(form && (form.ats === 'workday' || form.ats === 'oracle')) ? `
@@ -191,9 +199,15 @@ export function renderReady(body, form, ctx, handlers, extra) {
   if (auto) auto.addEventListener('click', () => handlers.onAutoApply());
   const agent = body.querySelector('#tcvAfAgentBtn');
   if (agent) agent.addEventListener('click', () => handlers.onAgent());
+  const agentGo = body.querySelector('#tcvAfAgentContinueBtn');
+  if (agentGo) agentGo.addEventListener('click', () => {
+    agentGo.disabled = true;
+    handlers.onAgentContinue();
+  });
   const tailor = body.querySelector('#tcvAfTailorBtn');
   if (tailor) tailor.addEventListener('click', (e) => { e.preventDefault(); handlers.onTailor(); });
   bindLink(body, '#tcvAfProfileLink', handlers.onOpenProfile);
+  bindLink(body, '#tcvAfSetupProfile', handlers.onSetupProfile);
   bindLink(body, '#tcvAfUpgrade', handlers.onUpgrade);
 }
 
@@ -220,9 +234,13 @@ export function renderResults(body, result, ctx, handlers) {
   const counts = decisions.length ? summarize(decisions) : (result.counts || {});
   const filled = (counts[FILL] || 0) + (counts[DOCUMENT] || 0);
   const byForm = decisions.filter(d => d.byForm).length;
+  const still = wasDone(body);
 
+  const auto = handlers.auto || null;
+  const doneFirst = !!(auto && auto.state === 'done');
   body.innerHTML = `
     <div class="tcv-af-panel">
+      ${doneFirst ? autoBannerHtml(auto, decisions, still) : ''}
       ${summaryHtml(filled, decisions.length, [
         byForm ? pill('review', `${byForm} from your resume`) : '',
         counts[SUGGEST] ? pill('review', `${counts[SUGGEST]} to review`) : '',
@@ -230,13 +248,15 @@ export function renderResults(body, result, ctx, handlers) {
         counts[PROFILE] ? pill('ask', `${counts[PROFILE]} for your profile`) : '',
       ])}
       ${result.page > 1 ? `<div class="tcv-source">Page ${esc(result.page)} of this application</div>` : ''}
-      ${autoBannerHtml(handlers.auto, decisions)}
+      ${doneFirst ? '' : autoBannerHtml(auto, decisions, still)}
       <button class="tcv-btn tcv-btn-start" id="tcvAfRerun"><svg class="tcv-ico" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 11-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>Autofill this page</button>
       ${result.serverError ? `<div class="tcv-af-note">${esc(result.serverError)}</div>` : ''}
       ${result.opaqueHosts ? `<div class="tcv-af-note tcv-af-note-quiet">
         ${esc(result.opaqueHosts)} field group(s) on this page are built in a way
         we can't read — check those by hand.</div>` : ''}
       <div id="tcvAfBody">${GROUPS.map(g => groupHtml(g, decisions)).join('')}</div>
+      ${auto && auto.pages ? earlierPagesHtml(auto.pages, auto.currentKey) : ''}
+      ${auto && auto.steps && auto.steps.length ? stepsFoldHtml(auto.steps) : ''}
       ${handlers.onNext ? `<div class="tcv-af-next-bar">
         <button class="tcv-btn tcv-btn-start tcv-btn-cta" id="tcvAfNext">Continue to the next page <span aria-hidden="true">▸</span></button>
       </div>` : ''}
@@ -271,7 +291,7 @@ export function renderResults(body, result, ctx, handlers) {
  * Auto-apply's state above the results: paused (what is blocking, with Continue
  * and Stop), stopped (why), or done (the Review page — the person submits).
  */
-function autoBannerHtml(auto, decisions) {
+function autoBannerHtml(auto, decisions, still) {
   if (!auto) return '';
   const blockers = auto.blockers || [];
   const list = blockers.length ? `<ul class="tcv-af-auto-list">${blockers.map(b => {
@@ -285,7 +305,9 @@ function autoBannerHtml(auto, decisions) {
       : 'Auto-apply stopped';
   return `
     <div class="tcv-af-auto tcv-af-auto-${esc(auto.state || 'paused')}" id="tcvAfAuto">
-      <div class="tcv-af-auto-title">${esc(title)}</div>
+      ${cardTitle(auto.state === 'done', title, still)}
+      ${auto.job && auto.job.role ? `<div class="tcv-af-auto-msg tcv-agent-job">${esc(auto.job.role)}${
+        auto.job.company ? ` · ${esc(auto.job.company)}` : ''}</div>` : ''}
       ${auto.message ? `<div class="tcv-af-auto-msg">${esc(auto.message)}</div>` : ''}
       ${list}
       ${auto.state === 'paused' ? `
@@ -538,7 +560,8 @@ function offerToRemember(body, result, handlers) {
       ? await handlers.onRemember(learnable)
       : await rememberAnswers(learnable);
     if (res && res.saved) {
-      btn.textContent = `✓ Saved ${res.saved}`;
+      const toProfile = (res.profile_filled || []).length;
+      btn.textContent = `✓ Saved ${res.saved}` + (toProfile ? ` · ${toProfile} to your profile` : '');
       return;
     }
     btn.textContent = 'Could not save';
@@ -566,25 +589,124 @@ const SCAN_DOC = `<div class="tcv-af-doc" role="progressbar" aria-label="Scannin
   <span class="tcv-af-doc-scan"></span>
 </div>`;
 
-/** The "we're working" view, for the duration of a run. */
+/**
+ * The "we're working" view, for the duration of a run.
+ * `auto`: { page, onStop } for auto-apply, whose Stop waits for the page to
+ * finish; the agent's adds stopLabel / stoppingLabel, as its Stop is at once.
+ * A page of 0 (the agent on a one-page form) keeps the scanning title.
+ */
 export function renderRunning(body, phase, auto) {
   body.innerHTML = `
     <div class="tcv-af-panel tcv-af-scan">
       ${SCAN_DOC}
-      <div class="tcv-af-scan-title">${auto
-        ? `AI is applying · page ${esc(auto.page || 1)}`
+      <div class="tcv-af-scan-title">${auto && auto.page
+        ? `AI is applying · page ${esc(auto.page)}`
         : 'AI is scanning this page'}</div>
       <div class="tcv-af-scan-sub" id="tcvAfPhase">${esc(phase || 'Reading the form…')}</div>
-      ${auto && auto.onStop ? `<button class="tcv-btn tcv-btn-outline-accent" id="tcvAfAutoStop">Stop after this page</button>` : ''}
+      ${auto && auto.onStop ? `<button class="tcv-btn tcv-btn-outline-accent" id="tcvAfAutoStop">${esc(auto.stopLabel || 'Stop after this page')}</button>` : ''}
     </div>`;
   const stop = body.querySelector('#tcvAfAutoStop');
   if (stop) {
     stop.addEventListener('click', () => {
       stop.disabled = true;
-      stop.textContent = 'Stopping after this page…';
+      stop.textContent = auto.stoppingLabel || 'Stopping after this page…';
       auto.onStop();
     });
   }
+}
+
+/** The agent's step log. */
+function stepsHtml(steps) {
+  if (!steps || !steps.length) return '';
+  return `<ol class="tcv-agent-steps">${steps.map(s => `
+        <li><span class="tcv-agent-step-icon" aria-hidden="true">${esc(AGENT_ICON[s.kind] || '·')}</span>
+          <span>${esc(s.label)}${s.detail ? `<span class="tcv-agent-step-why">${esc(s.detail)}</span>` : ''}</span></li>`).join('')}
+      </ol>`;
+}
+
+/** The step log folded under the finished card's answers. */
+function stepsFoldHtml(steps) {
+  return `
+      <details class="tcv-af-fold tcv-agent-steps-fold">
+        <summary>How the agent got here (${steps.length} step${steps.length === 1 ? '' : 's'})</summary>
+        ${stepsHtml(steps)}
+      </details>`;
+}
+
+/**
+ * The earlier pages of an agent run, each folded, newest first: what was asked,
+ * what went in, and where it came from (policy.keepPage's records). Read-only —
+ * their fields are on a page no longer loaded — so no show / Change / Forget,
+ * and a word on how to change one. `currentKey`: the page on screen, which the
+ * full results above already show.
+ */
+function earlierPagesHtml(pages, currentKey) {
+  const list = (pages || []).map((p, i) => ({ p, n: i + 1 })).filter(x => x.p && x.p.key !== currentKey);
+  if (!list.length) return '';
+  return `
+      <div class="tcv-af-pages">
+        <div class="tcv-af-group-title">Earlier pages · ${list.length}</div>
+        ${list.reverse().map(({ p, n }) => pageFoldHtml(p, n)).join('')}
+      </div>`;
+}
+
+function pageFoldHtml(page, n) {
+  const rows = page.rows || [];
+  const filled = rows.filter(r => r.action === FILL || r.action === DOCUMENT).length;
+  const review = rows.filter(r => r.action === SUGGEST || r.byForm).length;
+  const need = rows.filter(r => r.action === ASK || r.action === PROFILE).length;
+  const groups = GROUPS.map((g) => {
+    const mine = rows.filter(g.match || (r => r.action === g.action && !(g.action === FILL && r.byForm)));
+    if (!mine.length) return '';
+    return `
+          <div class="tcv-af-group tcv-af-group-${esc(g.badge)}">
+            <div class="tcv-af-group-title">${esc(g.title)} · ${mine.length}</div>
+            ${mine.map(r => `
+            <div class="tcv-af-row tcv-af-row-past">
+              <div class="tcv-af-row-head">
+                <span class="tcv-af-badge tcv-af-${esc(g.badge)}">${esc(g.icon)}</span>
+                <span class="tcv-af-row-label">${esc(r.label)}</span>
+              </div>
+              ${r.value ? `<div class="tcv-af-row-value">${esc(r.value)}</div>` : ''}
+              ${r.source ? `<div class="tcv-af-row-src">from ${esc(SOURCE_LABEL[r.source] || r.source)}</div>`
+                : (r.reason ? `<div class="tcv-af-row-src">${esc(r.reason)}</div>` : '')}
+            </div>`).join('')}
+          </div>`;
+  }).join('');
+  return `
+        <details class="tcv-af-fold tcv-af-page-fold">
+          <summary>Page ${esc(n)}${page.title ? ` — ${esc(page.title)}` : ''} · ${esc(filled)} filled${
+            review ? ` <span class="tcv-af-summary-pill tcv-af-review">${esc(review)} to review</span>` : ''}${
+            need ? ` <span class="tcv-af-summary-pill tcv-af-ask">${esc(need)} need you</span>` : ''}</summary>
+          ${groups}
+          <div class="tcv-af-note tcv-af-note-quiet">To change one, go Back to this page on the form.</div>
+        </details>`;
+}
+
+/**
+ * The "Ready to submit" tick: a green disc pops in, overshoots and settles, then
+ * a white tick sweeps across it. Redrawn from icons/success-tick.lottie.json (a
+ * LottieFiles animation, 56×56 at 48 fps) as SVG + CSS, so no player library
+ * ships: the geometry and timing are that file's (see .tcv-done-tick in
+ * sidebar.css). `still` draws it finished — the panel redraws on every update,
+ * and the tick plays once, when the card first turns done.
+ */
+function doneTick(still) {
+  return `<svg class="tcv-done-tick${still ? ' tcv-done-tick-still' : ''}" viewBox="0 0 56 56" width="32" height="32" aria-hidden="true" focusable="false">
+      <circle class="tcv-done-tick-disc" cx="28" cy="28" r="24.23"/>
+      <path class="tcv-done-tick-mark" d="M18.39 27.17 26.2 33.88 40.73 18.99" pathLength="100"/>
+    </svg>`;
+}
+
+/** The card's title, with the animated tick when it is done. */
+function cardTitle(done, text, still) {
+  if (!done) return `<div class="tcv-af-auto-title">${esc(text)}</div>`;
+  return `<div class="tcv-af-auto-title tcv-af-auto-title-done">${doneTick(still)}<span>${esc(text.replace(/^✓\s*/, ''))}</span></div>`;
+}
+
+/** Was this body already showing the done card before this redraw? */
+function wasDone(body) {
+  try { return !!(body && body.querySelector('.tcv-af-auto-done')); } catch (e) { return false; }
 }
 
 const AGENT_TITLE = {
@@ -611,11 +733,12 @@ export function renderAgent(body, run, handlers) {
   const job = (run && run.job) || {};
   const live = state === 'running' || state === 'filling';
   const blockers = (run && run.blockers) || [];
+  const still = wasDone(body);
   body.innerHTML = `
     <div class="tcv-af-panel">
       <div class="tcv-af-auto tcv-af-auto-${esc(state === 'filling' ? 'running' : state)}" id="tcvAgentCard">
-        <div class="tcv-af-auto-title">${esc(AGENT_TITLE[state] || AGENT_TITLE.running)}</div>
-        ${job.role ? `<div class="tcv-af-auto-msg">${esc(job.role)}${job.company ? ` · ${esc(job.company)}` : ''}</div>` : ''}
+        ${cardTitle(state === 'done', AGENT_TITLE[state] || AGENT_TITLE.running, still)}
+        ${job.role ? `<div class="tcv-af-auto-msg tcv-agent-job">${esc(job.role)}${job.company ? ` · ${esc(job.company)}` : ''}</div>` : ''}
         ${run && run.message ? `<div class="tcv-af-auto-msg" id="tcvAgentMsg">${esc(run.message)}</div>` : ''}
         ${blockers.length ? `<ul class="tcv-af-auto-list">${blockers.map(b => `<li>${esc(b)}</li>`).join('')}</ul>` : ''}
         ${state === 'paused' ? `
@@ -627,10 +750,8 @@ export function renderAgent(body, run, handlers) {
             <button class="tcv-btn tcv-btn-outline-accent" id="tcvAgentStop">Stop</button>
           </div>` : ''}
       </div>
-      ${steps.length ? `<ol class="tcv-agent-steps">${steps.map(s => `
-        <li><span class="tcv-agent-step-icon" aria-hidden="true">${esc(AGENT_ICON[s.kind] || '·')}</span>
-          <span>${esc(s.label)}${s.detail ? `<span class="tcv-agent-step-why">${esc(s.detail)}</span>` : ''}</span></li>`).join('')}
-      </ol>` : ''}
+      ${state === 'done' && run && run.pages && run.pages.length ? earlierPagesHtml(run.pages, '') : ''}
+      ${stepsHtml(steps)}
       <div class="tcv-af-note tcv-af-note-quiet">
         The agent never submits. It stops at the review page, and you click Submit.
       </div>
@@ -657,4 +778,5 @@ export const PHASE_TEXT = {
   filling: 'Filling the form…',
   repairing: 'Fixing what didn’t take…',
   resume: 'Answering the required questions left, from your resume…',
+  tailoring: 'Finishing your tailored resume for this job…',
 };

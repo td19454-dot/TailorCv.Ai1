@@ -34,6 +34,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 
+import cover_letter_jobs
 import document_store
 from database import SessionLocal
 from models import User, UserApplyProfile, UserApplyQA
@@ -673,7 +674,9 @@ SECTIONS: list[tuple[str, str, list[Spec]]] = [
              max_len=60),
         Spec("availableStartDate", "available_start_date", "Earliest start date",
              placeholder="e.g. 01/09/2026", max_len=60),
-        Spec("expectedSalary", "expected_salary", "Expected salary",
+        Spec("expectedSalary", "expected_salary", "Expected salary", kind="salary",
+             help="Only ever filled from this answer — never guessed.", max_len=60),
+        Spec("currentSalary", "current_salary", "Current salary", kind="salary",
              help="Only ever filled from this answer — never guessed.", max_len=60),
     ]),
     ("answers", "Common questions", [
@@ -784,7 +787,7 @@ async def _effective(db, user, prof) -> dict:
                   or (", ".join(p.top_skills) if not (facts.get("skills") or []) else
                       ", ".join(str(s).strip() for s in facts["skills"] if str(s).strip())),
         "noticePeriod": p.notice_period, "availableStartDate": p.available_start_date,
-        "expectedSalary": p.expected_salary,
+        "expectedSalary": p.expected_salary, "currentSalary": p.current_salary,
         "whyThisRole": p.why_this_role,
         "projects": projects_from_facts(facts.get("projects")),
     }
@@ -930,6 +933,9 @@ async def profile_page(request: Request):
             "resume_uploaded": uploaded.strftime("%d %b %Y") if uploaded else "",
             "has_cover_letter": has_cover,
             "cover_generated": cover_at.strftime("%d %b %Y") if cover_at else "",
+            # The letter a resume upload started, still being written: the
+            # card says so and the page waits for it (profile_page.js).
+            "cover_writing": cover_letter_jobs.state(user.id) == cover_letter_jobs.WRITING,
             # The "Auto Apply Job" panel: this page is also the extension's page
             # now (logged-in /extension redirects here) — install link and the
             # designs the extension downloads in.
@@ -942,12 +948,19 @@ async def profile_page(request: Request):
         db.close()
 
 
+# The pages after the start screen (upload or fill by hand), in the order a
+# person thinks of themselves: who they are, where, what they've done, what
+# they want, then eligibility and the voluntary questions last. "start" and
+# "done" are drawn by static/onboarding.js and are not progress steps.
 ONBOARDING_STEPS = [
-    ("resume", "Resume"), ("documents", "Template & cover letter"),
-    ("education", "Education"), ("experience", "Experience"),
-    ("authorization", "Work authorization"), ("eeo", "EEO"), ("skills", "Skills"),
-    ("personal", "Personal"), ("links", "Links"),
+    ("details", "Your details"), ("address", "Address"),
+    ("experience", "Experience"), ("education", "Education"), ("skills", "Skills"),
+    ("preferences", "Preferences"), ("authorization", "Work authorization"),
+    ("eeo", "Voluntary"),
 ]
+# Bookmarks to the old step names still open somewhere sensible.
+_OLD_ONBOARDING_STEPS = {"resume": "start", "documents": "details", "personal": "details",
+                         "links": "details"}
 
 
 @router.get("/onboarding", response_class=HTMLResponse)
@@ -976,9 +989,10 @@ async def onboarding_page(request: Request):
         uploaded = user.base_resume_uploaded_at if has_resume else None
         has_cover = bool(user.base_cover_letter_path
                          and await document_store.ensure_file_async(user.base_cover_letter_path))
-        step = request.query_params.get("step") or "resume"
-        if step not in {s for s, _ in ONBOARDING_STEPS}:
-            step = "resume"
+        step = request.query_params.get("step") or "start"
+        step = _OLD_ONBOARDING_STEPS.get(step, step)
+        if step not in {s for s, _ in ONBOARDING_STEPS} | {"start", "done"}:
+            step = "start"
         return templates.TemplateResponse(request, "onboarding.html", {
             "request": request,
             "steps": ONBOARDING_STEPS,
@@ -997,6 +1011,8 @@ async def onboarding_page(request: Request):
                     "yesNo": YES_NO, "country": COUNTRY_OPTIONS, "gender": GENDER_OPTIONS,
                     "race": RACE_OPTIONS, "veteran": VETERAN_OPTIONS,
                     "disability": DISABILITY_OPTIONS, "lgbtq": LGBTQ_OPTIONS,
+                    "title": TITLE_OPTIONS, "remote": REMOTE,
+                    "citizenship": CITIZENSHIP_OPTIONS, "pronouns": PRONOUN_OPTIONS,
                 },
             },
         })
@@ -1503,6 +1519,100 @@ async def save_profile(request: Request, payload: ProfileSave):
                                           rf.load_cached_facts(db, user) is not None)}
     finally:
         db.close()
+
+
+# ── answers typed in the extension that fill an empty profile field ────────
+
+# The extension's field key (chrome-extension/src/autofill/match.js) → the profile
+# field that key is read from. Only plain one-value fields. Never the sensitive
+# ones — work authorization, salary, birth, EEO stay one deliberate answer on the
+# profile, not whatever was typed into one employer's form — and never composites
+# (phone, location, a whole address) or prose (why this role).
+WRITE_BACK_KEYS = {
+    "first_name": "firstName", "middle_name": "middleName", "last_name": "lastName",
+    "name_title": "nameTitle",
+    "linkedin_url": "linkedinUrl", "github_url": "githubUrl", "portfolio_or_website": "portfolioUrl",
+    "address_line1": "addressLine1", "address_line2": "addressLine2", "address_city": "city",
+    "address_state": "state", "postal_code": "postalCode", "address_country": "country",
+    "years_of_experience": "yearsExperience", "gpa": "gpa",
+    "willing_to_relocate": "willingToRelocate", "remote_work_preference": "remotePreference",
+    "notice_period": "noticePeriod", "available_start_date": "availableStartDate",
+}
+_MONTH_NAMES = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+
+
+def _iso_date(text: str) -> str:
+    """A typed date as ISO (2026-09-01), read the way the extension reads dates
+    (match.js parseLooseDate: month first unless the first number can only be a
+    day). "" when it is not a whole date ("Immediately", "Sep 2026")."""
+    t = text.strip()
+    m = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", t)
+    if m:
+        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    else:
+        m = re.fullmatch(r"(\d{1,2})[/.\-](\d{1,2})[/.\-](\d{4})", t)
+        if m:
+            a, b, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            mo, d = (b, a) if a > 12 else (a, b)
+        else:
+            m = (re.fullmatch(r"([A-Za-z]{3,9})\.?\s+(\d{1,2}),?\s+(\d{4})", t)
+                 or re.fullmatch(r"(\d{1,2})\s+([A-Za-z]{3,9})\.?,?\s+(\d{4})", t))
+            if not m:
+                return ""
+            day, name = (m.group(2), m.group(1)) if m.group(1)[0].isalpha() else (m.group(1), m.group(2))
+            if name[:3].lower() not in _MONTH_NAMES:
+                return ""
+            y, mo, d = int(m.group(3)), _MONTH_NAMES.index(name[:3].lower()) + 1, int(day)
+    try:
+        return date(y, mo, d).isoformat()
+    except ValueError:
+        return ""
+
+
+def _write_back_value(spec: Spec, answer: str) -> str:
+    """The form's answer as this profile field stores it, or "" to leave it alone."""
+    text = re.sub(r"\s+", " ", str(answer or "")).strip()
+    if not text or len(text) > spec.max_len:
+        return ""
+    if spec.kind == "select":
+        # The form's own option ("On-site", "YES") against the profile's choices.
+        flat = lambda v: re.sub(r"[^a-z0-9]", "", str(v).lower())
+        for value, label in spec.options:
+            if value and flat(text) in (flat(value), flat(label)):
+                return value
+        return ""
+    if spec.key == "availableStartDate":
+        return _iso_date(text) or text
+    return text
+
+
+def write_back_answers(db, user_id: int, items: list[dict]) -> list[str]:
+    """Fill EMPTY profile fields from answers typed into the extension's panel.
+
+    Each item names the extension field key it answered (profile_key). A field
+    the profile already holds is never changed: that answer was given
+    deliberately, and the form only asked because the profile had nothing.
+    No profile row yet means nothing is written — onboarding creates the
+    profile, not a stray form answer. Returns the keys that were filled."""
+    wanted = [(i["profile_key"], WRITE_BACK_KEYS[i["profile_key"]], i["answer"])
+              for i in items if i.get("profile_key") in WRITE_BACK_KEYS]
+    if not wanted:
+        return []
+    prof = db.query(UserApplyProfile).filter(UserApplyProfile.user_id == user_id).first()
+    if not prof:
+        return []
+    filled = []
+    for bank_key, spec_key, answer in wanted:
+        spec = ALL_SPECS[spec_key]
+        if str(getattr(prof, spec.column, "") or "").strip():
+            continue
+        value = _write_back_value(spec, answer)
+        if value:
+            setattr(prof, spec.column, value)
+            filled.append(bank_key)
+    if filled:
+        db.commit()
+    return filled
 
 
 # ── saved answers ─────────────────────────────────────────────────────────

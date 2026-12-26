@@ -10,6 +10,7 @@
     easyApply: "This job uses LinkedIn Easy Apply. The agent only handles applications on the company\u2019s own site \u2014 fill this one on LinkedIn.",
     typePassword: "Type a password for your new account (in both boxes if asked), then press Continue \u2014 the agent creates the account.",
     signIn: "Sign in on this page, then press Continue.",
+    signInOrCreate: "Sign in here if you already have an account. No account yet? Press Continue and I\u2019ll create one.",
     code: "Enter the verification code you were sent, then press Continue.",
     steps: `Stopped after ${MAX_STEPS} steps \u2014 check where the application is, then press Continue.`,
     time: "This application has been running for 20 minutes \u2014 check where it is, then press Continue.",
@@ -61,8 +62,10 @@
       gateClearedFp: "",
       fillPurpose: "",
       // what the fill under way is: application | profile | account
-      pending: null
+      pending: null,
       // { kind: 'click', fp, label, at, expectTab } | { kind: 'fill', key, at }
+      pages: []
+      // each filled page's answers, for the finished screen (keepPage)
     };
   }
   function urlNoHash(url) {
@@ -146,6 +149,14 @@
     if (!form || !form.passwordEmpty) return null;
     return pause(purpose === "account" ? MSG.typePassword : MSG.signIn);
   }
+  var CREATE_ACCOUNT_RE = /\b(create\s+(an\s+|your\s+|a\s+new\s+|new\s+)?(account|profile)|register|sign\s*-?\s*up|new\s+(user|candidate)|join\s+now)\b/i;
+  function signInFirst(run, el, snap, resp) {
+    if (!CREATE_ACCOUNT_RE.test(`${el.text || ""} ${el.aria || ""}`)) return null;
+    const purposes = Object.values(resp && resp.forms || {});
+    if (!purposes.includes("sign_in")) return null;
+    if (run && run.gateClearedFp && run.gateClearedFp === fingerprint(snap)) return null;
+    return pause(MSG.signInOrCreate);
+  }
   function fromModel(run, snap, resp) {
     const r = resp || {};
     const reason = String(r.reason || "").slice(0, 200);
@@ -158,6 +169,8 @@
       if (el.forbidden && !finish || el.disabled) return pause(MSG.unsure);
       const waitForPassword = passwordPause(el, snap, r);
       if (waitForPassword) return waitForPassword;
+      const askFirst = signInFirst(run, el, snap, r);
+      if (askFirst) return askFirst;
       if (run.clicked[clickKey(fingerprint(snap), el)]) return pause(MSG.repeat);
       const move = { type: "click", id: el.id, label: el.text || el.aria, reason };
       if (finish) move.finishForm = el.form;
@@ -187,6 +200,21 @@
     run.noProgress += 1;
     return run.noProgress >= MAX_NO_PROGRESS ? "stuck" : "same";
   }
+  var MAX_PAGES_KEPT = 20;
+  var MAX_ROWS_KEPT = 150;
+  function keepPage(run, page, purpose, now) {
+    if (!run || !page || purpose === "account") return false;
+    const key2 = String(page.key || "");
+    const rows = Array.isArray(page.rows) ? page.rows.slice(0, MAX_ROWS_KEPT) : [];
+    if (!key2 || !rows.length) return false;
+    if (!Array.isArray(run.pages)) run.pages = [];
+    const record2 = { key: key2, title: String(page.title || "").slice(0, 80), purpose: purpose || "application", rows, at: now || 0 };
+    const at = run.pages.findIndex((p) => p.key === key2);
+    if (at >= 0) run.pages[at] = record2;
+    else run.pages.push(record2);
+    if (run.pages.length > MAX_PAGES_KEPT) run.pages.splice(0, run.pages.length - MAX_PAGES_KEPT);
+    return true;
+  }
   function publicView(run) {
     if (!run) return null;
     return {
@@ -200,11 +228,119 @@
         url: run.job && run.job.url || ""
       },
       steps: run.steps.slice(-12),
-      stepCount: run.stepCount
+      stepCount: run.stepCount,
+      // Every page's answers, only once it is done: renders mid-run stay small.
+      pages: run.status === "done" ? run.pages || [] : []
     };
   }
   function historyFor(run) {
     return run.steps.slice(-8).map((s) => ({ kind: s.kind, label: s.label, detail: s.detail }));
+  }
+
+  // src/agent/access.js
+  var DOMAINS = [
+    "thetailorcv.com",
+    // Job boards (content.js ADAPTERS)
+    "linkedin.com",
+    "indeed.com",
+    "naukri.com",
+    "glassdoor.com",
+    "glassdoor.co.in",
+    "glassdoor.co.uk",
+    "ziprecruiter.com",
+    "monster.com",
+    "simplyhired.com",
+    "dice.com",
+    "wellfound.com",
+    "angel.co",
+    // Application systems (discover.js detectAts) and their posting APIs (jobsource.js)
+    "greenhouse.io",
+    "lever.co",
+    "ashbyhq.com",
+    "myworkdayjobs.com",
+    "myworkdaysite.com",
+    "workday.com",
+    "smartrecruiters.com",
+    "workable.com",
+    "icims.com",
+    "jobvite.com",
+    "bamboohr.com",
+    "taleo.net",
+    "successfactors.com",
+    "successfactors.eu",
+    "sapsf.com",
+    "sapsf.eu",
+    "oraclecloud.com"
+  ];
+  var HOST_MATCHES = DOMAINS.map((d) => `https://*.${d}/*`);
+  var JOB_WORDS = ["job", "career", "opening", "position", "vacanc", "posting", "apply", "recruit", "talent"];
+  var JOB_URL_MATCHES = JOB_WORDS.map((w) => `https://*/*${w}*`);
+  var BROAD = { origins: ["<all_urls>"] };
+  var TOP_FILES = ["env.js", "analytics.bundle.js", "styles.bundle.js", "autofill.bundle.js", "jobsource.js", "content.js"];
+  var FRAME_FILES = ["autofill.bundle.js"];
+  var JOB_SCRIPT_IDS = ["tcv-job-pages", "tcv-job-frames"];
+  function hostOf(url) {
+    try {
+      return new URL(url).hostname.toLowerCase();
+    } catch (_) {
+      return "";
+    }
+  }
+  function isListedUrl(url) {
+    const host = hostOf(url);
+    return !!host && DOMAINS.some((d) => host === d || host.endsWith(`.${d}`));
+  }
+  async function hasBroadAccess(chrome2) {
+    try {
+      return !!await chrome2.permissions.contains(BROAD);
+    } catch (_) {
+      return false;
+    }
+  }
+  async function injectInto(chrome2, tabId, opts) {
+    const o = opts || {};
+    if (o.before) await chrome2.scripting.executeScript({ target: { tabId }, func: o.before });
+    await chrome2.scripting.executeScript({ target: { tabId, allFrames: true }, files: FRAME_FILES });
+    await chrome2.scripting.executeScript({ target: { tabId }, files: TOP_FILES.filter((f) => !FRAME_FILES.includes(f)) });
+  }
+  async function injectFrame(chrome2, tabId, frameId) {
+    await chrome2.scripting.executeScript({ target: { tabId, frameIds: [frameId] }, files: FRAME_FILES });
+  }
+  async function syncJobPageScripts(chrome2) {
+    if (!chrome2.scripting || !chrome2.scripting.registerContentScripts) return false;
+    const has = await hasBroadAccess(chrome2);
+    let registered = [];
+    try {
+      registered = (await chrome2.scripting.getRegisteredContentScripts({ ids: JOB_SCRIPT_IDS })).map((s) => s.id);
+    } catch (_) {
+      registered = [];
+    }
+    if (!has) {
+      if (registered.length) await chrome2.scripting.unregisterContentScripts({ ids: registered });
+      return false;
+    }
+    if (registered.length === JOB_SCRIPT_IDS.length) return true;
+    if (registered.length) await chrome2.scripting.unregisterContentScripts({ ids: registered });
+    await chrome2.scripting.registerContentScripts([
+      {
+        id: "tcv-job-pages",
+        matches: JOB_URL_MATCHES,
+        excludeMatches: HOST_MATCHES,
+        js: TOP_FILES,
+        runAt: "document_idle",
+        persistAcrossSessions: true
+      },
+      {
+        id: "tcv-job-frames",
+        matches: JOB_URL_MATCHES,
+        excludeMatches: HOST_MATCHES,
+        js: FRAME_FILES,
+        allFrames: true,
+        runAt: "document_idle",
+        persistAcrossSessions: true
+      }
+    ]);
+    return true;
   }
 
   // src/agent/background.js
@@ -220,11 +356,30 @@
     READ_MS: 700,
     LOAD_WAIT_MS: 15e3,
     LOADING_RECHECK_MS: 3e3,
-    LOADING_WATCH_MS: 2 * 60 * 1e3
+    LOADING_WATCH_MS: 2 * 60 * 1e3,
+    // After a page's HTML is ready, before the agent loads TailorCV into it:
+    // Chrome's own job-page loading runs at document idle, just after.
+    INJECT_SETTLE_MS: 600
   }, typeof self !== "undefined" && self.__TCV_AGENT_TIMING || {});
   var RELOOKS = 2;
   var key = (tabId) => `tcv_agent:${tabId}`;
   var sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  var marks = /* @__PURE__ */ new Map();
+  function mark(tabId, why) {
+    if (tabId == null) return;
+    marks.set(tabId, Date.now());
+    console.info(`[TailorCV agent] \u2500\u2500 ${why} (tab ${tabId}) \u2014 timing from here`);
+  }
+  function tlog(tabId, msg) {
+    const t0 = marks.get(tabId);
+    console.info(`[TailorCV agent] ${t0 ? `+${((Date.now() - t0) / 1e3).toFixed(1)}s ` : ""}${msg}`);
+  }
+  function snapLine(snap) {
+    if (!snap) return "no snapshot";
+    const f = snap.form || {};
+    const form = f.present ? `form: ${f.ats || "?"}${f.framed ? " in a frame" : ""}, ${f.fieldCount || 0} fields, ${f.certain ? "recognised" : "not recognised"}` : "no form yet";
+    return `${form}; ${(snap.elements || []).length} controls${snap.busy ? `; busy (${snap.busy})` : ""}`;
+  }
   async function load(tabId) {
     if (tabId == null) return null;
     const stored = await chrome.storage.session.get(key(tabId));
@@ -294,7 +449,7 @@
     await save(run);
     await render(run);
   }
-  function hostOf(url) {
+  function hostOf2(url) {
     try {
       return new URL(url).host;
     } catch (_) {
@@ -303,7 +458,8 @@
   }
   async function adopt(run, fromTab, toTabId, url) {
     if (fromTab === toTabId) return;
-    const host = hostOf(url) || "the new tab";
+    const host = hostOf2(url) || "the new tab";
+    mark(toTabId, `opened ${host}`);
     await render(run, { status: "moved", message: `Continuing in the ${host} tab.` });
     run.tabId = toTabId;
     run.pending = null;
@@ -323,7 +479,7 @@
     try {
       tab = await chrome.tabs.create({ url, openerTabId: from, active: true });
     } catch (e) {
-      await pauseRun(run, `Couldn't open ${hostOf(url) || "the application"} \u2014 open it by hand, then press Continue.`);
+      await pauseRun(run, `Couldn't open ${hostOf2(url) || "the application"} \u2014 open it by hand, then press Continue.`);
       return;
     }
     await adopt(run, from, tab.id, url);
@@ -334,13 +490,20 @@
     const deadline = Date.now() + TIMING.LOAD_WAIT_MS;
     for (; ; ) {
       const fp = fingerprint(snap);
-      if (readable(snap) && fp === prevFp && !snap.busy) return snap;
-      if (Date.now() >= deadline) return readable(snap) ? snap : null;
+      if (readable(snap) && fp === prevFp && !snap.busy) {
+        tlog(tabId, "page settled (two reads agree)");
+        return snap;
+      }
+      if (Date.now() >= deadline) {
+        tlog(tabId, `stopped waiting for the page to settle (${TIMING.LOAD_WAIT_MS / 1e3}s)`);
+        return readable(snap) ? snap : null;
+      }
       prevFp = fp;
       await sleep(TIMING.READ_MS);
       const fresh = await load(tabId);
       if (!fresh || fresh.status !== "running") return "gone";
       snap = await snapshotOf(tabId) || snap;
+      tlog(tabId, `read \u2014 ${snapLine(snap)}${fingerprint(snap) === fp ? "" : " (changed since the last read)"}`);
     }
   }
   async function resumeIfDrawn(run) {
@@ -368,11 +531,13 @@
       if (!run) return;
       if (run.status === "paused" && run.pauseKind === "loading" && !await resumeIfDrawn(run)) return;
       if (run.status !== "running") return;
+      tlog(tabId, "step starts");
       if (!await pageReady(tabId)) {
         await pauseRun(run, "This page didn\u2019t load TailorCV. Reload it, then press Continue.");
         return;
       }
       let snap = await snapshotOf(tabId);
+      tlog(tabId, `first read \u2014 ${snapLine(snap)}`);
       if (!snap) {
         await pauseRun(run, MSG.unsure);
         return;
@@ -387,6 +552,7 @@
           if (!fresh || fresh.status !== "running") return;
           snap = await snapshotOf(tabId) || snap;
         }
+        tlog(tabId, `click wait over \u2014 the page ${fingerprint(snap) === run.pending.fp ? "looks unchanged" : "changed"}`);
       }
       const drawn = await settled(tabId, snap);
       if (drawn === "gone") return;
@@ -415,10 +581,14 @@
         run.clearGate = false;
       }
       let move = decide(run, snap, Date.now());
+      if (move.type !== "ask_model") tlog(tabId, `decided in code, no AI call: ${move.type}`);
       for (let look = 0; move.type === "ask_model"; look++) {
         await render(run, { message: "Reading the page\u2026" });
+        tlog(tabId, "asking the AI\u2026");
+        const askedAt = Date.now();
         const res = await askModel(run, snap);
         move = res.error ? { type: "pause", message: res.error } : fromModel(run, snap, res.data);
+        tlog(tabId, `AI answered in ${((Date.now() - askedAt) / 1e3).toFixed(1)}s: ${move.type}`);
         if (res.error || move.type !== "pause" || look >= RELOOKS) break;
         const now = await load(tabId);
         if (!now || now.status !== "running") return;
@@ -516,6 +686,7 @@
       run.pending = { kind: "click", fp, label: res.label || move.label, at: now, expectTab: false };
       await save(run);
       await render(run);
+      mark(run.tabId, `clicked \u201C${res.label || move.label}\u201D`);
       schedule(run.tabId, CLICK_SETTLE_MS);
     }
   }
@@ -599,9 +770,24 @@
     }
   }
   async function handleMessage(msg, sender) {
+    if (msg.type === "AGENT_GRANTED") return onGranted(Number(msg.tabId), !!msg.granted);
     const tabId = sender && sender.tab && sender.tab.id;
     if (tabId == null) return { error: "no_tab" };
     const now = Date.now();
+    if (msg.type === "AGENT_ACCESS") {
+      if (await hasBroadAccess(chrome)) return { data: { granted: true } };
+      await openGrantWindow(tabId);
+      return { data: { granted: false, asked: true } };
+    }
+    if (msg.type === "AGENT_ACCESS_STATE") return { data: { granted: await hasBroadAccess(chrome) } };
+    if (msg.type === "AGENT_ACCESS_REMOVE") {
+      try {
+        await chrome.permissions.remove(BROAD);
+      } catch (_) {
+      }
+      await syncJobPageScripts(chrome);
+      return { data: { granted: await hasBroadAccess(chrome) } };
+    }
     if (msg.type === "AGENT_START") {
       const job = msg.job || {};
       const run2 = newRun({ tabId, job: {
@@ -623,6 +809,7 @@
         run2.pending = { kind: "click", fp: String(msg.fp || ""), label: clicked.label || "Apply", at: now, expectTab: true };
         await save(run2);
         await render(run2);
+        mark(tabId, `clicked \u201C${clicked.label || "Apply"}\u201D on the posting`);
         schedule(tabId, CLICK_SETTLE_MS);
       } else {
         await save(run2);
@@ -676,6 +863,10 @@
     }
     if (msg.type === "AGENT_EVENT") {
       if (run.status !== "filling" && run.status !== "paused") return { data: publicView(run) };
+      if (msg.kind === "page_answers") {
+        if (keepPage(run, msg.page, run.fillPurpose || "application", now)) await save(run);
+        return { data: publicView(run) };
+      }
       if (msg.kind === "fill_done") {
         run.status = "running";
         run.pending = null;
@@ -689,6 +880,8 @@
         run.fillPurpose = "";
         record(run, "filled", `${FILLED[purpose] || FILLED.application}${n ? ` (${n} field${n === 1 ? "" : "s"})` : ""}`, "", now);
         await save(run);
+        tlog(tabId, `fill finished (${n} fields)`);
+        mark(tabId, "fill finished");
         schedule(tabId, SETTLE_MS);
       } else if (msg.kind === "final") {
         run.pauseSource = "fill";
@@ -726,6 +919,79 @@
     }
     return { error: "Unknown agent message" };
   }
+  var GRANT_PAGE = "grant.html";
+  async function openGrantWindow(tabId) {
+    const url = chrome.runtime.getURL(`${GRANT_PAGE}?tab=${encodeURIComponent(tabId)}`);
+    try {
+      await chrome.windows.create({ url, type: "popup", width: 460, height: 540, focused: true });
+    } catch (_) {
+      await chrome.tabs.create({ url, active: true });
+    }
+  }
+  async function onGranted(tabId, granted) {
+    const has = await hasBroadAccess(chrome);
+    await syncJobPageScripts(chrome);
+    if (!Number.isFinite(tabId)) return { data: { granted: has } };
+    const run = await load(tabId);
+    if (has && run && run.pauseKind === "access") {
+      try {
+        await injectInto(chrome, tabId);
+      } catch (_) {
+      }
+      await sleep(PING_MS);
+      await render(run);
+    }
+    try {
+      await toTab(tabId, { type: "AGENT_ACCESS_RESULT", granted: has && granted });
+    } catch (_) {
+    }
+    return { data: { granted: has } };
+  }
+  async function answers(tabId) {
+    try {
+      return !!await toTab(tabId, { type: "AGENT_PING" });
+    } catch (_) {
+      return false;
+    }
+  }
+  async function loadInRunTab(d) {
+    if (!d || d.tabId == null || d.tabId < 0 || !/^https?:/.test(d.url || "") || isListedUrl(d.url)) return;
+    const run = await load(d.tabId);
+    if (!run) return;
+    if (!await hasBroadAccess(chrome)) {
+      if (d.frameId !== 0 || run.status !== "running") return;
+      await pauseRun(run, `TailorCV needs access to ${hostOf2(d.url)} to carry on. Allow it in the window that opened, then press Continue.`, { kind: "access" });
+      await openGrantWindow(d.tabId);
+      return;
+    }
+    await sleep(TIMING.INJECT_SETTLE_MS);
+    try {
+      if (d.frameId === 0) {
+        if (await answers(d.tabId)) return;
+        await injectInto(chrome, d.tabId);
+        tlog(d.tabId, `loaded TailorCV on ${hostOf2(d.url)}`);
+      } else {
+        await injectFrame(chrome, d.tabId, d.frameId);
+      }
+    } catch (e) {
+      tlog(d.tabId, `could not load TailorCV on ${hostOf2(d.url)}: ${e && e.message}`);
+    }
+  }
+  if (chrome.webNavigation && chrome.webNavigation.onDOMContentLoaded) {
+    chrome.webNavigation.onDOMContentLoaded.addListener((d) => loadInRunTab(d).catch((err) => console.warn("[TailorCV agent] load failed \u2014", err && err.message)));
+  }
+  if (chrome.permissions && chrome.permissions.onAdded) {
+    chrome.permissions.onAdded.addListener(() => {
+      syncJobPageScripts(chrome).catch(() => {
+      });
+    });
+    chrome.permissions.onRemoved.addListener(() => {
+      syncJobPageScripts(chrome).catch(() => {
+      });
+    });
+  }
+  if (chrome.permissions) syncJobPageScripts(chrome).catch(() => {
+  });
   if (chrome.webNavigation && chrome.webNavigation.onCreatedNavigationTarget) {
     chrome.webNavigation.onCreatedNavigationTarget.addListener(async (d) => {
       const run = await load(d.sourceTabId);
@@ -734,8 +1000,19 @@
       await adopt(run, d.sourceTabId, d.tabId, d.url);
     });
   }
+  if (chrome.webNavigation && chrome.webNavigation.onDOMContentLoaded) {
+    const where = (d) => `${d.frameId === 0 ? "page" : "frame"} ${hostOf2(d.url) || d.url}`;
+    const watched = (d) => marks.has(d.tabId) && /^https?:/.test(d.url || "");
+    chrome.webNavigation.onDOMContentLoaded.addListener((d) => {
+      if (watched(d)) tlog(d.tabId, `${where(d)}: HTML ready`);
+    });
+    chrome.webNavigation.onCompleted.addListener((d) => {
+      if (watched(d)) tlog(d.tabId, `${where(d)}: fully loaded`);
+    });
+  }
   chrome.tabs.onUpdated.addListener(async (tabId, info) => {
     if (info.status !== "complete") return;
+    if (marks.has(tabId)) tlog(tabId, "Chrome: the tab finished loading");
     const run = await load(tabId);
     if (!run) return;
     if (run.status === "running" || run.status === "paused" && run.pauseKind === "loading") {
@@ -762,4 +1039,5 @@
     });
   });
   self.__tcvAgent = { handleMessage };
+  self.__tcvAccess = { injectInto: (tabId, opts) => injectInto(chrome, tabId, opts) };
 })();

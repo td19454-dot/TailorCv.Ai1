@@ -540,6 +540,56 @@ export function splitPhone(phone) {
   return out;
 }
 
+// "Phone — Please list your phone number including country code": the number,
+// asked whole, not the country-code box beside it.
+const WHOLE_NUMBER_RE = /\b(with|including|incl|include)\b[^.]{0,16}?\b(country|dial(l?ing)?|isd|calling)\s+code\b/i;
+const NATIONAL_ONLY_RE = /\bwithout\b[^.]{0,16}?\b(country|dial(l?ing)?|isd|calling)\s+code\b|\bno\s+(country|isd)\s+code\b|\b(10|ten)[\s-]?digits?\b/i;
+const PHONE_WORDS_RE = /\b(phone|mobile|telephone|whats\s?app)\b|\bwhat'?\s?s\s+app\b/i;
+
+/**
+ * A box for a phone NUMBER: "Phone", "Mobile", "What's APP Number" — not its
+ * extension, device type or country-code box. Pure: the row's label and hints.
+ */
+export function isPhoneNumberField(row) {
+  if (!row) return false;
+  const label = String(row.label || '');
+  if (/extension|\bext\b|device|type|code/i.test(label) && !WHOLE_NUMBER_RE.test(label)) return false;
+  return (row.hints && row.hints.type === 'tel') || PHONE_WORDS_RE.test(label);
+}
+
+/** The label names a phone number (WhatsApp included), whatever else it says. */
+export function namesPhone(label) {
+  return PHONE_WORDS_RE.test(String(label || ''));
+}
+
+/**
+ * A phone box that takes the number without its dial code: a number-only input
+ * (no "+", no spaces — a WhatsApp number box), or one whose label or
+ * placeholder says "without country code" / "10 digit". One that says "with /
+ * including country code" takes the whole number.
+ */
+export function wantsNationalNumber(row) {
+  const hints = (row && row.hints) || {};
+  if (hints.type === 'number') return true;
+  const text = `${(row && row.label) || ''} ${hints.placeholder || ''}`;
+  if (WHOLE_NUMBER_RE.test(text)) return false;
+  return NATIONAL_ONLY_RE.test(text);
+}
+
+/** The box's own limits (maxlength, pattern) accept this value. */
+export function phoneFits(value, hints) {
+  const h = hints || {};
+  if (h.maxLength && value.length > h.maxLength) return false;
+  if (h.pattern) {
+    let re = null;
+    for (const flags of ['v', 'u', '']) {
+      try { re = new RegExp(`^(?:${h.pattern})$`, flags); break; } catch (e) { re = null; }
+    }
+    if (re && !re.test(value)) return false;
+  }
+  return true;
+}
+
 const MONTHS = {
   jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3, apr: 4, april: 4,
   may: 5, jun: 6, june: 6, jul: 7, july: 7, aug: 8, august: 8, sep: 9, sept: 9,
@@ -625,6 +675,9 @@ export function formatDateForField(value, hints) {
 
   if (type === 'date') return `${d.y}-${pad(d.m)}-${pad(d.d)}`;   // ISO, per spec
   if (type === 'month') return `${d.y}-${pad(d.m)}`;
+  // A number box, or one shown as just "YYYY", holds the year alone:
+  // "01/01/2027" in a number input is refused (Databricks, Dec 2026).
+  if (type === 'number' || /^\s*yyyy\s*$/i.test(String(h.placeholder || ''))) return String(d.y);
 
   // Take the shape from whatever the field advertises.
   const hint = `${h.placeholder || ''} ${h.pattern || ''} ${h.format || ''}`.toLowerCase();
@@ -802,7 +855,11 @@ export const FIELD_SYNONYMS = [
   // only into a field whose options are honorifics (hasHonorificOptions).
   { key: 'name_title', labels: ['title', 'salutation', 'name prefix', 'honorific', 'prefix'] },
   { key: 'email', labels: ['email', 'email address', 'e mail', 'contact email'] },
-  { key: 'phone', labels: ['phone', 'phone number', 'mobile', 'mobile number', 'telephone', 'contact number', 'cell'] },
+  // A WhatsApp number is the person's phone number (shaped for its box by
+  // shapePhone: a number-only box gets it without the dial code).
+  { key: 'phone', labels: ['phone', 'phone number', 'mobile', 'mobile number', 'telephone', 'contact number', 'cell',
+                           'whatsapp number', 'whatsapp mobile number', 'whatsapp contact number', 'whatsapp phone number',
+                           'whats app number', 'what s app number'] },
 
   // location
   { key: 'location', labels: ['location', 'current location', 'where are you based', 'where do you live'] },
@@ -823,7 +880,9 @@ export const FIELD_SYNONYMS = [
   // on Oracle, "Country Phone Code" on Workday). Answered from the stored phone
   // number — before this it matched nothing, went to the model, and Oracle's
   // picker was left empty, so the form rejected the number beside it.
-  { key: 'phone_country_code', labels: ['country code', 'phone country code', 'country phone code', 'dial code', 'dialing code', 'calling code', 'country calling code', 'phone code'] },
+  // Never "Phone — … your phone number including country code": that is the
+  // whole number (notRe; see WHOLE_NUMBER_RE).
+  { key: 'phone_country_code', notRe: /\b(with|including|incl|include)\b.*\bcode\b/, labels: ['country code', 'phone country code', 'country phone code', 'dial code', 'dialing code', 'calling code', 'country calling code', 'phone code'] },
   // "Country of Application": the country of residence (the person's choice, Oct 2026).
   { key: 'address_country', labels: ['country', 'country of residence', 'country of application'] },
   { key: 'postal_code', labels: ['zip', 'zip code', 'postal code', 'postcode', 'pin code'] },
@@ -862,7 +921,10 @@ export const FIELD_SYNONYMS = [
   { key: 'available_start_date', labels: ['start date', 'available start date', 'when can you start', 'earliest start date', 'availability date',
     // ExxonMobil (Oct 2026): "When are you available to start working?",
     // "…when is the earliest you will be able to start employment?"
-    'available to start', 'earliest start'] },
+    'available to start', 'earliest start'],
+    // Never a year or month alone: "Start date year" is Greenhouse's Education
+    // start year, which "start date" claimed (Databricks, Dec 2026).
+    not: ['year', 'month'] },
   { key: 'willing_to_relocate', labels: ['relocate', 'willing to relocate', 'open to relocation'] },
   { key: 'remote_work_preference', labels: ['remote preference', 'work preference', 'work arrangement', 'onsite or remote', 'hybrid preference'] },
   { key: 'how_did_you_hear_about_us', labels: ['how did you hear', 'how did you find', 'referral source', 'where did you hear about us', 'source'] },
@@ -890,6 +952,8 @@ export const FIELD_SYNONYMS = [
   { key: 'country_of_birth', sensitive: true, labels: ['country of birth', 'country territory of birth', 'birth country', 'country where you were born'] },
   { key: 'city_of_birth', sensitive: true, labels: ['city of birth', 'place of birth', 'birth city', 'town of birth', 'birthplace'] },
   { key: 'expected_salary', sensitive: true, labels: ['expected salary', 'salary expectation', 'desired salary', 'compensation expectation', 'expected ctc', 'desired compensation'] },
+  // What the person earns now — the profile's own answer, never the expected one.
+  { key: 'current_salary', sensitive: true, labels: ['current salary', 'current ctc', 'present salary', 'present ctc', 'current compensation', 'current annual salary', 'current base salary', 'last drawn salary', 'existing ctc'] },
   { key: 'gender', sensitive: true, labels: ['gender', 'gender identity', 'gender do you identify as', 'gender you identify with', 'gender identify', 'sex'] },
   // "identify your race": the bare 'race' is one word, and one-word synonyms
   // absorb only one extra word — Greenhouse's "Please identify your race" has two.
@@ -991,12 +1055,21 @@ const BRITISH_SPELLINGS = [
   [/\blicence(s)?\b/gi, 'license$1'],
 ];
 
+/** An entry whose `not` words appear in the label is no answer for it. */
+function ruledOut(entry, sig) {
+  if (!entry) return false;
+  if (entry.notRe && entry.notRe.test(String(sig || ''))) return true;
+  if (!entry.not) return false;
+  const words = new Set(String(sig || '').split(' '));
+  return entry.not.some(w => words.has(w));
+}
+
 export function matchFieldKey(label, entries) {
   label = String(label || '').replace(OPTIONALITY_RE, ' ').trim();
   for (const [re, us] of BRITISH_SPELLINGS) label = label.replace(re, us);
   const sig = questionSignature(label);
   if (!sig) return null;
-  const pool = entries || FIELD_SYNONYMS;
+  const pool = (entries || FIELD_SYNONYMS).filter(e => !ruledOut(e, sig));
 
   for (const entry of pool) {
     for (const syn of entry.labels) {
@@ -1026,7 +1099,7 @@ const CATEGORY_KEYS = {
   work_authorization: ['authorized_to_work_in_country'],
   citizenship: ['citizenship_status', 'nationality'],
   birth: ['date_of_birth', 'country_of_birth', 'city_of_birth'],
-  salary: ['expected_salary'],
+  salary: ['expected_salary', 'current_salary'],
   demographic: ['gender', 'race_ethnicity', 'veteran_status', 'disability_status',
                 'gender_pronouns', 'lgbtq_identity'],
 };
@@ -1069,12 +1142,13 @@ export function matchSensitiveKey(label, category) {
   // current status regarding eligibility to work in India" and "your expected
   // total annual compensation" matched no synonym, and the sidebar said to add
   // to the profile answers it already held (DoorDash, Oct 2026). Never the
-  // EXPECTED salary for a current / last one.
+  // EXPECTED salary for a current / last one: that is the current salary's.
   if (category === 'work_authorization') {
     return FIELD_SYNONYMS.find(e => e.key === 'authorized_to_work_in_country') || null;
   }
-  if (category === 'salary' && !/\b(current|present|last|previous|existing)\b/.test(questionSignature(label))) {
-    return FIELD_SYNONYMS.find(e => e.key === 'expected_salary') || null;
+  if (category === 'salary') {
+    const current = /\b(current|present|last|previous|existing)\b/.test(questionSignature(label));
+    return FIELD_SYNONYMS.find(e => e.key === (current ? 'current_salary' : 'expected_salary')) || null;
   }
   // An EEO question in words no synonym carries — "Would you say you have a
   // disability?" took four extra words, and went back to the person on every

@@ -15,7 +15,7 @@
 // calls) after a dropdown reported success while the form still showed "This
 // field is required".
 
-import { commitMatches, bestOptionMatch, looksLikeDecline, normalizeOptionText, parseLooseDate, isPlaceholderOption } from './match.js';
+import { commitMatches, bestOptionMatch, looksLikeDecline, normalizeOptionText, parseLooseDate, isPlaceholderOption, isPhoneNumberField } from './match.js';
 import { coerce, candidatesFor, citizenshipOption, degreeEntry, sharesWord } from './plan.js';
 import { scrollIntoView, dismissListbox, reprobe, datePartOf, isNodeVisible, isNodeDrawn, hiddenReason,
          isChosenValue, isChoiceSelected, controlAncestor, readComboboxOptions, picklistButton,
@@ -344,9 +344,12 @@ function searchToken(value) {
   return head.length >= 2 ? head : text;
 }
 
-export async function commitCombobox(row, value, candidates, readFirst, drill, place) {
+export async function commitCombobox(row, value, candidates, readFirst, drill, place, searchOnly) {
   const el = row.el;
   if (!el) return false;
+  // A search word from the resume pass (run.js forceAnswers): typed, and only
+  // a row that is the person's own is clicked — see ownRowIndex().
+  if (searchOnly) { candidates = []; readFirst = null; drill = null; place = null; }
   // `value` stays the primary answer; the rest are other shapes of it that
   // this list might be the one to want. See candidatesFor() in plan.js.
   const shapes = dedupe([value].concat(candidates || []));
@@ -457,7 +460,9 @@ export async function commitCombobox(row, value, candidates, readFirst, drill, p
             picklistButton(el) ? TIMING.remoteSearchMs : TIMING.optionWaitMs * 2);
           options = await waitOutLoading(el, shapes, options);
         }
-        if (!options.length) {
+        // Not for a search word: a list arriving just as Enter lands would take
+        // its highlighted first row, which is nobody's answer.
+        if (!options.length && !searchOnly) {
           // Workday's multiselect search only shows results on Enter. Here Enter
           // runs the search; it does not pick anything, so it is safe to press
           // before an option is chosen.
@@ -479,6 +484,8 @@ export async function commitCombobox(row, value, candidates, readFirst, drill, p
       }
     }
     options = usable(options);
+
+    if (searchOnly) return await commitOwnRow(row, value, searchOnly.own || [], options);
 
     // EEO: choose exactly as the planner would have with the list in hand —
     // same shapes, same guards, same decline fallback — never the bare fuzzy
@@ -568,6 +575,60 @@ export async function commitCombobox(row, value, candidates, readFirst, drill, p
     // one open breaks every write after this one.
     dismissListbox(row.el);
   }
+}
+
+/**
+ * Of the rows a search word listed, the one that is the person's own: its index,
+ * or -1. A search word is not an answer — "University" lists every university,
+ * and the first row holding the word was clicked for a school the list does not
+ * have (Databricks, Dec 2026). A row is theirs when it is exactly what the model
+ * answered (it copied a listed entry, or named the row), when it holds every
+ * word of the answer they stored (`own`: "Jadavpur University, Kolkata" for
+ * "Jadavpur University") and no other row does, or when the model answered
+ * "Other" and the list has one Other row. Anything else: no click.
+ */
+export function ownRowIndex(value, own, labels) {
+  const norm = s => normalizeOptionText(s);
+  const words = s => norm(s).split(' ').filter(Boolean);
+  const want = norm(value);
+  const exact = want ? labels.findIndex(l => norm(l) === want) : -1;
+  if (exact >= 0) return exact;
+  const mine = (own || []).map(norm).filter(Boolean);
+  for (const o of mine) {
+    const i = labels.findIndex(l => norm(l) === o);
+    if (i >= 0) return i;
+  }
+  const holding = [];
+  labels.forEach((l, i) => {
+    const got = new Set(words(l));
+    if (mine.some(o => o.split(' ').every(t => got.has(t)))) holding.push(i);
+  });
+  if (holding.length) return holding.length === 1 ? holding[0] : -1;
+  if (/^others?\b/.test(want)) {
+    const others = [];
+    labels.forEach((l, i) => { if (/^others?\b/.test(norm(l))) others.push(i); });
+    if (others.length === 1) return others[0];
+  }
+  return -1;
+}
+
+/** Click the person's own row among a search word's results (ownRowIndex), or nothing. */
+async function commitOwnRow(row, value, own, options) {
+  const labels = options.map(n => optionLabel(n));
+  const i = ownRowIndex(value, own, labels);
+  if (i < 0) {
+    note('no row of theirs', `"${value}" listed ${labels.length}`);
+    reportDropdownFailure(row, value, options);
+    // The search word stays out of the box: it is no answer of anyone's.
+    try { setText(typableInput(row) || row.el, '', { blur: false }); } catch (e) {}
+    return false;
+  }
+  const node = options[i];
+  try { node.scrollIntoView({ block: 'nearest' }); } catch (e) {}
+  pressPointer(rowClickTarget(node, labels[i]));
+  if (await settlesTo(row, [labels[i]])) return true;
+  reportDropdownFailure(row, value, options);
+  return false;
 }
 
 /**
@@ -740,6 +801,9 @@ function searchStep(query, input, el, options) {
     rowsOnPage: cells,
     rowsSkipped: (options || []).length ? undefined : rowsRejected(doc),
     firstOffered: (options || []).slice(0, 5).map(n => optionLabel(n)),
+    // More of what this search listed, for the resume pass's model (run.js
+    // searchesTried): a type-to-search box has no other list to show it.
+    offered: (options || []).slice(0, 15).map(n => optionLabel(n)).filter(Boolean),
   };
 }
 
@@ -1528,6 +1592,7 @@ function pickReadFirst(readFirst, labels, wholeList) {
   }
   const pick = coerce(readFirst.stored, {
     kind: 'combobox',
+    label: readFirst.label || '',
     options: labels,
     candidates: candidatesFor(readFirst.key, readFirst.stored, {}),
     candidateKey: readFirst.key,
@@ -1790,10 +1855,7 @@ function sameDate(iso, shown) {
 }
 
 function isPhoneField(row) {
-  if (!row) return false;
-  const label = row.label || '';
-  if (/extension|\bext\b|device|type|code/i.test(label)) return false;
-  return (row.hints && row.hints.type === 'tel') || /\b(phone|mobile|telephone)\b/i.test(label);
+  return isPhoneNumberField(row);
 }
 
 /** The same number, ignoring spacing, punctuation and a leading dial code. */
@@ -1915,7 +1977,7 @@ export async function applyDecision(decision) {
       // "Higher Degree" on Abbott's Degree (Dec 2026).
       if (!wrote && !hasRealOptions(row.el)) {
         wrote = await commitCombobox(row, value, decision.candidates, decision.readFirst, decision.drill,
-                                     decision.place);
+                                     decision.place, decision.searchOnly);
       }
       break;
     case 'combobox':
@@ -1923,7 +1985,7 @@ export async function applyDecision(decision) {
         ? await commitHierarchyPick(row, decision.hierarchy.leaf, decision.hierarchy.parents,
                                     decision.hierarchy.fallback)
         : await commitCombobox(row, value, decision.candidates, decision.readFirst, decision.drill,
-                               decision.place);
+                               decision.place, decision.searchOnly);
       break;
     case 'radio':
     case 'checkbox':
@@ -1972,6 +2034,9 @@ export async function applyDecision(decision) {
   if (!result.ok && (row.kind === 'combobox' || row.kind === 'select')
       && !(decision.options && decision.options.length)) {
     let labels = (row.seenOptions && row.seenOptions.length) ? row.seenOptions : [];
+    // Seen after typing, they are that search's results, not the list: the
+    // resume pass sends them as searches tried, never as options to pick from.
+    const afterSearch = labels.length > 0 && !!(row.searchTrace && row.searchTrace.length);
     if (!labels.length) {
       // Our failed search text would filter the list down to nothing ("No
       // results were found"), and a box that still has focus does not reopen.
@@ -1982,7 +2047,10 @@ export async function applyDecision(decision) {
       await sleep(TIMING.settleMs);
       try { labels = await readComboboxOptions(row); } catch (e) { labels = []; }
     }
-    if (labels.length) decision.options = labels.map(label => ({ value: label, label }));
+    if (labels.length) {
+      decision.options = labels.map(label => ({ value: label, label }));
+      decision.optionsAfterSearch = afterSearch;
+    }
   }
   return result;
 }

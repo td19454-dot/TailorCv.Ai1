@@ -82,6 +82,7 @@ class ApplicantProfile:
     remote_preference: str = ""
     notice_period: str = ""
     expected_salary: str = ""
+    current_salary: str = ""
     available_start_date: str = ""
     # Always LinkedIn (no profile answer); the extension does the same.
     how_did_you_hear: str = "LinkedIn"
@@ -544,6 +545,7 @@ def _profile_to_dict(prof) -> dict:
         "current_title": prof.current_title or "",
         "notice_period": prof.notice_period or "",
         "expected_salary": prof.expected_salary or "",
+        "current_salary": getattr(prof, "current_salary", None) or "",
         "available_start_date": prof.available_start_date or "",
         "how_did_you_hear": prof.how_did_you_hear or "",
         "why_this_role": prof.why_this_role or "",
@@ -691,6 +693,7 @@ async def build_applicant_profile(snap: dict, narrative: bool = True) -> Applica
         remote_preference=str(prof.get("remote_preference") or "").strip(),
         notice_period=str(prof.get("notice_period") or "").strip(),
         expected_salary=str(prof.get("expected_salary") or "").strip(),
+        current_salary=str(prof.get("current_salary") or "").strip(),
         available_start_date=str(prof.get("available_start_date") or "").strip(),
         how_did_you_hear="LinkedIn",
         nationality=str(prof.get("nationality") or "").strip(),
@@ -878,6 +881,7 @@ def answer_bank(p: ApplicantProfile) -> dict:
         "remote_work_preference": p.remote_preference,
         "notice_period": p.notice_period,
         "expected_salary": p.expected_salary,
+        "current_salary": p.current_salary,
         "available_start_date": p.available_start_date,
         "how_did_you_hear_about_us": p.how_did_you_hear,
         "why_do_you_want_this_role": p.why_this_role,

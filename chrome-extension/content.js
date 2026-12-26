@@ -82,6 +82,7 @@
   const LOCK_LOOP_START = 0.35;          // seconds
 
   let tcvBusy = false;
+  let tcvBusyWhat = '';   // 'tailor' or 'cover': what the busy button says it is doing
   let sb, body, launcher, globalStatus, progressWrap, progressBar, progressPct, progressTimer;
   let accountBtn, accountMenu, accountEmailEl, tabsEl, resultsEl;
   // Base resume's filename, shown in the job view's Resume card.
@@ -91,12 +92,30 @@
   // True only while renderNoBaseResume() is on screen — lets reopening the
   // panel (togglePanel) recheck without disturbing an in-progress login form.
   let noBaseResumeShown = false;
+  // False until the user finishes or skips /onboarding (the server's
+  // `onboarded`): the panel then offers to set the profile up.
+  let profileOnboarded = true;
   let manualJd = '';   // set when the user pastes or selects the JD themselves
   let lockSvgEl = null;
   let lockLoopTimer = null;
   // Once the free quota is hit, every job switch shows the upgrade prompt
   // directly instead of a tailor button that's guaranteed to 402 again.
   let quotaExceeded = false;
+  // The panel's "Apply with tailored resume" switch: on unless the person
+  // turned it off (kept across sessions). See resumeForFill().
+  const USE_TAILORED_KEY = 'tcvUseTailored';
+  let useTailored = true;
+  let tailoredLookup = null;   // this page's TAILORED_FIND answer, for the line under the switch
+  let recallTriedFor = '';     // the page whose posting jobsForResume() already looked up
+  try {
+    chrome.storage.local.get(USE_TAILORED_KEY, (got) => {
+      if (got && got[USE_TAILORED_KEY] === false) {
+        useTailored = false;
+        const input = document.getElementById('tcvUseTailored');
+        if (input) { input.checked = false; paintResumeToggle(); }
+      }
+    });
+  } catch (e) { /* no storage: the default stands */ }
 
   // ── Utilities ────────────────────────────────────────
 
@@ -870,16 +889,6 @@
     console.groupEnd();
   }
 
-  const SOURCE_LABEL = {
-    jsonld: 'Read from the job posting',
-    adapter: 'Read from this page',
-    heading: 'Detected on this page',
-    heuristic: 'Detected on this page',
-    manual: 'Using the text you provided',
-    remembered: 'From the job posting you came from',
-    posting: 'Read from the job posting',
-  };
-
   // ── Panel shell ──────────────────────────────────────
 
   // sidebar.css is bundled into styles.bundle.js (loaded before this file —
@@ -987,6 +996,11 @@
             <input type="checkbox" id="tcvAutoSkills">
             <span class="tcv-switch-track" aria-hidden="true"></span>
           </label>
+          <label class="tcv-account-item tcv-account-switch" title="TailorCV on job pages of every company's careers site, and the agent following your application there. Never on other sites you visit.">
+            <span>Run on every company careers site</span>
+            <input type="checkbox" id="tcvBroadAccess">
+            <span class="tcv-switch-track" aria-hidden="true"></span>
+          </label>
           <a class="tcv-account-item" href="${BASE_URL}/extension#ext-base-resume" target="_blank">Change base resume</a>
           <a class="tcv-account-item" href="${BASE_URL}/extension#ext-resume-template" target="_blank">Change resume template</a>
           <a class="tcv-account-item" href="${BASE_URL}/extension#ext-cover-template" target="_blank">Change cover letter template</a>
@@ -1060,6 +1074,22 @@
       track('panel_opened', { host: location.hostname, via: 'toolbar' });
     }
 
+    // While the panel is open the page is pushed aside (narrowed by the
+    // panel's width) instead of sitting under it, so the form is never
+    // covered; collapsed, the page gets its full width back. One observer on
+    // the panel's class covers every open/close path. Narrow windows keep the
+    // panel floating: 380px off them would leave the page unusable. A data
+    // attribute, not a class, so a site rewriting <html>'s className can't
+    // drop it.
+    const PUSH_MIN_WIDTH = 900;
+    const syncPagePush = () => {
+      const open = !sb.classList.contains('tcv-collapsed');
+      document.documentElement.setAttribute('data-tcv-pushed', open && window.innerWidth >= PUSH_MIN_WIDTH ? '1' : '0');
+    };
+    new MutationObserver(syncPagePush).observe(sb, { attributes: true, attributeFilter: ['class'] });
+    window.addEventListener('resize', syncPagePush);
+    syncPagePush();
+
     body = sb.querySelector('#tcvBody');
     // These live outside #tcvBody so they survive per-job re-renders — an
     // in-flight tailor request stays visible even after switching jobs.
@@ -1125,6 +1155,19 @@
       }
       autoSkillsInput.checked = !!(res.data && res.data.autoAddSkills);
       track('auto_add_skills_toggled', { enabled: autoSkillsInput.checked, via: 'account_menu' });
+    });
+
+    // The optional access (src/agent/access.js): on opens the Allow window,
+    // off gives it back. Shows the real state, whatever was asked.
+    const broadInput = sb.querySelector('#tcvBroadAccess');
+    sendMessage({ type: 'AGENT_ACCESS_STATE' }).then(res => syncBroadSwitch(!!(res && res.data && res.data.granted)));
+    broadInput.addEventListener('change', async () => {
+      const want = broadInput.checked;
+      broadInput.disabled = true;
+      const res = await sendMessage({ type: want ? 'AGENT_ACCESS' : 'AGENT_ACCESS_REMOVE' });
+      broadInput.disabled = false;
+      syncBroadSwitch(!!(res && res.data && res.data.granted));
+      track('broad_access_toggled', { enabled: want, via: 'account_menu' });
     });
 
     sb.querySelector('#tcvCopyStructure').addEventListener('click', async () => {
@@ -1604,6 +1647,13 @@
     });
   }
 
+  // The one-time profile setup. The cached profile is dropped first, so the
+  // panel asks again (and stops offering setup) once the user is back.
+  function openOnboarding() {
+    sendMessage({ type: 'PROFILE_REFRESH' });
+    window.open(`${BASE_URL}/onboarding`, '_blank');
+  }
+
   function renderNoBaseResume() {
     currentView = 'blocked';
     body.innerHTML = `
@@ -1630,13 +1680,19 @@
           </svg>
         </div>
       </div>
+      ${profileOnboarded ? `
       <div class="tcv-msg tcv-empty-msg">No base resume set yet.</div>
-      <a class="tcv-btn tcv-btn-start tcv-btn-link" href="${BASE_URL}/extension#ext-base-resume" target="_blank">Set one up on TailorCV →</a>
+      <a class="tcv-btn tcv-btn-start tcv-btn-link" href="${BASE_URL}/extension#ext-base-resume" target="_blank">Set one up on TailorCV →</a>` : `
+      <div class="tcv-msg tcv-empty-msg">Set up your profile to start. Upload your resume and we fill in the rest.</div>
+      <a class="tcv-btn tcv-btn-start tcv-btn-link" href="${BASE_URL}/onboarding" target="_blank" id="tcvSetupProfileLink">Set up my profile →</a>`}
       <a class="tcv-link tcv-retry-link" href="#" id="tcvNoResumeRetry">Already set one up? Retry</a>
     `;
     noBaseResumeShown = true;
-    body.querySelector('#tcvNoResumeRetry').addEventListener('click', (e) => {
+    const setup = body.querySelector('#tcvSetupProfileLink');
+    if (setup) setup.addEventListener('click', () => { sendMessage({ type: 'PROFILE_REFRESH' }); });
+    body.querySelector('#tcvNoResumeRetry').addEventListener('click', async (e) => {
       e.preventDefault();
+      if (!profileOnboarded) await sendMessage({ type: 'PROFILE_REFRESH' });
       refreshFull({ fresh: true });
     });
   }
@@ -1717,7 +1773,7 @@
     rememberPosting(job);
     const label = `${job.role || 'this job'}${job.company ? ' at ' + job.company : ''}`;
     const initial = (job.company || job.role || '?').trim().charAt(0).toUpperCase() || '?';
-    const tailorLabel = 'Working on another job…';
+    const tailorLabel = tcvBusyWhat === 'cover' ? 'Writing your cover letter…' : 'Tailoring your resume…';
     // One loud button that moves the application forward: autofill when this
     // page is the form, otherwise Start Application, which follows the
     // posting's own Apply button out to the company's ATS. Tailoring lives in
@@ -1729,10 +1785,15 @@
             ? `<img src="${esc(job.logo)}" alt="" referrerpolicy="no-referrer">` : esc(initial)}</div>
           <div class="tcv-job-text">
             <div class="tcv-job-title">${esc(job.role || 'This job')}</div>
-            <div class="tcv-job-meta">${job.company ? esc(job.company) + ' · ' : ''}${SOURCE_LABEL[job.source] || ''}</div>
+            ${job.company ? `<div class="tcv-job-meta tcv-job-company">${esc(job.company)}</div>` : ''}
           </div>
         </div>
       </div>
+      ${profileOnboarded ? '' : `
+      <div class="tcv-af-note tcv-af-setup">
+        Set up your profile once (about 5 minutes) — autofill answers every
+        application from it. <a href="#" id="tcvAfSetupProfile">Set up profile →</a>
+      </div>`}
       ${hasForm() ? `
       <button class="tcv-btn tcv-btn-start tcv-btn-cta" id="tcvAfFillBtn">Autofill this application <span aria-hidden="true">▸</span></button>` : `
       <button class="tcv-btn tcv-btn-start tcv-btn-cta" id="tcvStartAppBtn">Start Application <span aria-hidden="true">▸</span></button>`}
@@ -1765,7 +1826,7 @@
             <div class="tcv-match-sub" id="tcvMatchSub">Skill match for this job</div>
           </div>
         </div>
-        <button class="tcv-btn tcv-btn-outline-accent" id="tcvTailorBtn">${tcvBusy ? tailorLabel : '<svg class="tcv-ico" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 013 3L7 19l-4 1 1-4z"/></svg>Tailor Resume'}</button>
+        <button class="tcv-btn tcv-btn-outline-accent" id="tcvTailorBtn">${tcvBusy ? tailorLabel : '<span class="tcv-dl-circle" aria-hidden="true"><svg class="tcv-dl-arrow" viewBox="0 0 384 512"><path d="M169.4 470.6c12.5 12.5 32.8 12.5 45.3 0l160-160c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0L224 370.8 224 64c0-17.7-14.3-32-32-32s-32 14.3-32 32l0 306.7L54.6 265.4c-12.5-12.5-32.8-12.5-45.3 0s-12.5 32.8 0 45.3l160 160z"/></svg><span class="tcv-dl-tray"></span></span><span>Download tailored resume</span>'}</button>
       </div>
       <div id="tcvResultSlot"></div>
       <button class="tcv-card tcv-row-card" id="tcvCoverBtn" type="button">
@@ -1792,6 +1853,9 @@
     if (fillBtn) fillBtn.addEventListener('click', () => runAutofill());
     const startBtn = body.querySelector('#tcvStartAppBtn');
     if (startBtn) startBtn.addEventListener('click', () => startApplication());
+    mountResumeToggle(fillBtn || startBtn);
+    const setupLink = body.querySelector('#tcvAfSetupProfile');
+    if (setupLink) setupLink.addEventListener('click', (e) => { e.preventDefault(); openOnboarding(); });
 
 
     // Both actions run off the same JD and the same stored base resume, so the cover
@@ -1824,6 +1888,140 @@
       return;
     }
     startAgent({ fromPosting: true });
+  }
+
+  // ── Applying with the tailored resume ────────────────────────────────
+  //
+  // With the panel's switch on, an application gets the resume tailored for
+  // its job: one already tailored (on this page or on the posting it came
+  // from), or one tailored now. The worker keeps them (background.js,
+  // "Tailored resumes") and hands the upload the right file. Never another
+  // job's, and a tailor that fails falls back to the base resume, said plainly.
+
+  /** The job this page is for, every way we know it: this page, the posting it came from. */
+  async function jobsForResume() {
+    const urls = [location.href, backToPostingHref()].filter(Boolean);
+    const out = [];
+    const add = (job) => {
+      if (!job || !job.jd_string || out.some(j => j.jd_string === job.jd_string)) return;
+      out.push({ jd_string: job.jd_string, role: job.role || '', company: job.company || '',
+                 url: job.url || location.href, urls: urls.concat(job.url ? [job.url] : []) });
+    };
+    // This page first. lastJob only when this page shows none: it may be a
+    // posting the person has since left, and its resume must not go up here.
+    let here = null;
+    try { here = extractJob(); } catch (_) { here = null; }
+    add(here || lastJob);
+    add(applicationJob);
+    // Looked up once per page: a miss can mean fetching the page again.
+    if (!out.length && recallTriedFor !== location.href) {
+      recallTriedFor = location.href;
+      try { add(await findJobForApplication()); } catch (_) { /* nothing found */ }
+    }
+    return out;
+  }
+
+  /** Worth starting a tailor from: the page has an upload, or its form is in a frame we can't see into. */
+  function pageTakesUpload() {
+    return !!(document.querySelector('input[type="file"]') || (!applyForm && applyFrame));
+  }
+
+  function tailorFailNote(code) {
+    if (!code) return '';
+    if (code === 'upgrade_required') return 'No tailors left, so your base resume was used.';
+    if (code === 'not_logged_in') return 'Signed out of TailorCV, so your base resume was used.';
+    if (code === 'no_job') return 'No job description was found here, so your base resume was used.';
+    return "Couldn't tailor your resume for this job, so your base resume was used.";
+  }
+
+  /**
+   * Which resume this fill uploads: { id, pending } for a tailored one (still
+   * being made when pending — the upload waits for it), or { id: null, note }
+   * for the base resume. `agent`: the agent's run, which may use the tailor its
+   * Start Application began.
+   */
+  async function resumeForFill(agent) {
+    if (!useTailored) return { id: null, note: '' };
+    try {
+      const jobs = await jobsForResume();
+      let res = await sendMessage({ type: 'TAILORED_FIND', jobs, agent: !!agent });
+      let hit = res && res.data;
+      if (!hit && jobs.length && pageTakesUpload()) {
+        res = await sendMessage({ type: 'TAILOR_FOR_APPLY', job: jobs[0] });
+        hit = res && res.data;
+      }
+      if (hit && (hit.ready || hit.pending)) return { id: hit.id, pending: !!hit.pending, note: '' };
+      return { id: null, note: tailorFailNote(hit ? hit.code : (jobs.length ? '' : 'no_job')) };
+    } catch (e) {
+      console.warn('[TailorCV] could not pick the tailored resume —', e && e.message);
+      return { id: null, note: tailorFailNote('failed') };
+    }
+  }
+
+  /**
+   * Start Application / Apply with agent: begin tailoring now, so the resume
+   * is ready by the time the agent reaches the upload (it clicks Apply, signs
+   * up and fills the profile meanwhile). `extraUrl`: where Apply leads.
+   */
+  async function tailorAheadForAgent(extraUrl) {
+    if (!useTailored) return;
+    try {
+      const jobs = await jobsForResume();
+      if (!jobs.length) return;
+      const job = jobs[0];
+      if (extraUrl) job.urls.push(extraUrl);
+      sendMessage({ type: 'TAILOR_FOR_APPLY', job, handoff: true });
+    } catch (e) {
+      console.warn('[TailorCV] could not start tailoring for the agent —', e && e.message);
+    }
+  }
+
+  // The switch, drawn under the main Start Application / Autofill button.
+  function mountResumeToggle(afterEl) {
+    if (!afterEl || !afterEl.parentNode) return;
+    const holder = document.createElement('div');
+    holder.innerHTML = `
+      <label class="tcv-resume-toggle" title="Upload a resume tailored for this job instead of your base resume">
+        <span class="tcv-resume-toggle-text">
+          <span class="tcv-resume-toggle-title">Apply with tailored resume</span>
+          <span class="tcv-resume-toggle-sub" id="tcvTailoredSub"></span>
+        </span>
+        <input type="checkbox" id="tcvUseTailored"${useTailored ? ' checked' : ''}>
+        <span class="tcv-switch-track" aria-hidden="true"></span>
+      </label>`;
+    const label = holder.firstElementChild;
+    afterEl.parentNode.insertBefore(label, afterEl.nextSibling);
+    const input = label.querySelector('#tcvUseTailored');
+    input.addEventListener('change', () => {
+      useTailored = input.checked;
+      try { chrome.storage.local.set({ [USE_TAILORED_KEY]: useTailored }); } catch (e) { /* kept for this page */ }
+      track('tailored_resume_toggled', { enabled: useTailored });
+      paintResumeToggle();
+    });
+    tailoredLookup = null;
+    paintResumeToggle();
+    jobsForResume()
+      .then(jobs => sendMessage({ type: 'TAILORED_FIND', jobs }).then(res => ({ jobs: jobs.length, hit: res && res.data })))
+      .then((found) => { tailoredLookup = found; paintResumeToggle(); })
+      .catch(() => {});
+  }
+
+  function paintResumeToggle() {
+    const sub = document.getElementById('tcvTailoredSub');
+    if (!sub) return;
+    const hit = tailoredLookup && tailoredLookup.hit;
+    let text;
+    if (!useTailored) text = 'Your base resume will be uploaded';
+    else if (!tailoredLookup) text = 'Checking for a tailored resume…';
+    else if (hit && hit.ready) text = '✓ Tailored for this job';
+    else if (hit && hit.pending) text = 'Tailoring for this job…';
+    else if (hit && hit.failed) {
+      text = hit.code === 'upgrade_required'
+        ? 'No tailors left — your base resume will be uploaded'
+        : 'Tailoring failed — your base resume will be uploaded';
+    } else if (!tailoredLookup.jobs) text = 'No job description here — your base resume will be uploaded';
+    else text = 'Tailors your resume for this job first';
+    sub.textContent = text;
   }
 
   // Fires immediately whenever a job is detected — deterministic and LLM-free
@@ -2152,6 +2350,7 @@
   async function runCoverLetter(job, label) {
     if (tcvBusy || !job) return;
     tcvBusy = true;
+    tcvBusyWhat = 'cover';
     refreshJobView();
     globalStatus.className = 'tcv-status-text';
     globalStatus.textContent = `Writing a cover letter for "${label}"…`;
@@ -2204,6 +2403,7 @@
     if (tcvBusy || !job) return;
     const jobUrl = window.location.href; // snapshot now — navigation shouldn't retag this request
     tcvBusy = true;
+    tcvBusyWhat = 'tailor';
     refreshJobView(); // re-render current button as disabled/"busy"
     globalStatus.className = 'tcv-status-text';
     globalStatus.textContent = `Tailoring "${label}"… this can take up to a minute.`;
@@ -2546,14 +2746,21 @@
     // A later step of an application we are already filling may have nothing to
     // fill yet; it still gets this view (and its button), not the paste-a-JD box.
     if (!hasForm() && !page) { renderManual(); return; }
+    // An agent run paused on an earlier page (a password the user typed, then
+    // pressed the form's own Next): its Continue leads, and reads this page.
+    const agentPaused = agentPausedHere();
     AF.ui.renderReady(body, applyForm || refreshApplyMode() || { fields: [], ats: 'generic' }, applyCtx, {
       onFill: () => runAutofill(),
       onAutoApply: () => startAutoApply(),
       onAgent: AF.agent ? () => startAgent({}) : null,
+      onAgentContinue: agentPaused ? () => agentContinue() : null,
       onTailor: () => renderTailorForApplication(),
       onOpenProfile: () => window.open(PROFILE_URL, '_blank'),
+      onSetupProfile: profileOnboarded ? null : () => openOnboarding(),
       onUpgrade: () => window.open(`${BASE_URL}/#pricing`, '_blank'),
     }, { page });
+    mountResumeToggle(body.querySelector(agentPaused ? '#tcvAfAgentContinueBtn' : '#tcvAfFillBtn')
+      || body.querySelector('#tcvAfFillBtn'));
 
     // Fetch the context in the background and repaint once. It carries the
     // blockers ("upload your base resume first") and the quota state, and both
@@ -2843,7 +3050,24 @@
     // review; auto-apply's loop makes that same pass itself, once per step.
     // `opts.agent`: the apply agent is driving, and a required Terms box stands
     // between it and the next page (plan.js ticks those, never a marketing box).
-    const runCtx = Object.assign({}, ctx, jobContext(), { resumePass: !isAuto, agentRun: !!(opts && opts.agent) });
+    // The resume this fill uploads: tailored for this job when the switch is on.
+    const resume = await resumeForFill(!!(opts && opts.agent));
+    // `opts.resumePass`: agentFill's fill makes the resume pass inside the run,
+    // so it happens in whichever frame holds the form — its own pass needed live
+    // decisions and skipped embedded forms (Databricks' Greenhouse, Dec 2026).
+    // Not the Workday / Oracle loop's fills: that loop makes the pass itself.
+    const agentRun = !!(opts && opts.agent);
+    const runCtx = Object.assign({}, ctx, jobContext(), {
+      resumePass: !isAuto || !!(opts && opts.resumePass), agentRun,
+      resumeId: resume.id || '', resumePending: !!resume.pending,
+    });
+
+    // The agent's Stop, pressed while the profile and resume were being read.
+    if (agentRun && agentStopRequested) {
+      finishProgress(false);
+      applyBusy = false;
+      return { error: 'stopped', decisions: [], counts: {} };
+    }
 
     let result;
     try {
@@ -2872,6 +3096,13 @@
     finishProgress(!result.error);
     applyBusy = false;
 
+    // Stopped by the person: not a failure, and nothing to say about it here.
+    if (result.error === 'stopped') {
+      globalStatus.className = 'tcv-status-text';
+      globalStatus.textContent = '';
+      return result;
+    }
+
     if (result.error) {
       // A frame that reloaded (iCIMS after a resume upload) is not a failure:
       // what was filled may well be there, so it isn't shown as one.
@@ -2888,12 +3119,19 @@
     const filled = (counts.fill || 0) + (counts.document || 0);
     globalStatus.className = result.extensionReloaded ? 'tcv-status-text tcv-error' : 'tcv-status-text tcv-ok';
     // The resume and the AI answers could not be reached: the count would mislead.
+    // Which resume went up, when one did: the tailored one, or — wanted but
+    // not available — the base one and why.
+    const resumeNote = result.resumeUsed === 'tailored' ? ' · tailored resume uploaded'
+      : result.resumeUsed === 'base' && useTailored
+        ? `. ${resume.note || tailorFailNote(result.resumeFallback) || ''}`.replace(/\. $/, '')
+        : '';
     globalStatus.textContent = result.extensionReloaded
       ? '✗ The extension was reloaded — refresh this page, then autofill again.'
-      : `✓ Filled ${filled} field${filled === 1 ? '' : 's'}`;
+      : `✓ Filled ${filled} field${filled === 1 ? '' : 's'}${resumeNote}`;
     track('autofill_completed', {
       host: location.hostname,
       ats: result.ats,
+      resume: result.resumeUsed || '',
       field_count: (result.decisions || []).length,
       filled,
       review: counts.suggest || 0,
@@ -2943,6 +3181,12 @@
   let auto = null;   // { active, paused, stop, pages, result, pausedStep }
 
   function autoRunningInfo() {
+    // The agent's fill, on any site: its Stop ends the run at once, at the
+    // fill's next stage (AF.requestStop), not after the page.
+    if (agentDriven || agentFilling) {
+      return { page: auto && auto.active ? auto.pages : 0, onStop: () => agentStop(),
+               stopLabel: 'Stop', stoppingLabel: 'Stopping…' };
+    }
     return auto ? { page: auto.pages, onStop: () => stopAutoApply() } : null;
   }
 
@@ -3043,6 +3287,8 @@
             auto.retryPending = false;
             auto.retryChanged = filledCount(result) > 0;
           }
+          // The agent's Stop, which ended the fill at its next stage.
+          if (auto.stop) return finishAuto('stopped', 'Stopped. Carry on by hand, or start auto-apply again.');
           if (result.error) return pauseAuto(humanFillError(result.error), []);
           if (unfilledFieldsShown() && auto.stepFills < 2) {
             await waitForStepForm();
@@ -3090,6 +3336,8 @@
         // (JPMC's email step). A refusal that said something is pressed again
         // as before — a pick committed late goes through then (Visa).
         if (auto.retriedStep === stepKey() && auto.retrySilent && auto.retryChanged === false) return refusedPause(null);
+        // This page as it is left, for the agent's finished screen.
+        if (agentDriven) await sendPage(auto.result);
         currentView = 'running';
         applyBusy = true;          // the watcher must not repaint mid-move
         AF.ui.renderRunning(body, 'Saving and moving to the next page…', autoRunningInfo());
@@ -3221,19 +3469,36 @@
     auto.paused = true;
     auto.pausedStep = stepMarker();
     if (opts && opts.code) watchForVerify();
-    if (agentDriven) agentSync({ kind: 'paused', message, blockers: (blockers || []).map(b => b.label) });
+    if (agentDriven) {
+      if (auto.result) sendPage(auto.result);
+      agentSync({ kind: 'paused', message, blockers: (blockers || []).map(b => b.label) });
+    }
     track('auto_apply_paused', { host: location.hostname, page: auto.pages, blockers: (blockers || []).length });
     renderApplyResults(auto.result || { decisions: [], counts: {} }, autoBanner('paused', message, blockers));
   }
 
-  function finishAuto(state, message) {
+  async function finishAuto(state, message) {
     stopCodeWatch();
     auto.active = false;
     auto.paused = false;
-    if (agentDriven) agentSync({ kind: state === 'done' ? 'final' : 'stopped' });
     track(state === 'done' ? 'auto_apply_done' : 'auto_apply_stopped', { host: location.hostname, page: auto.pages });
     const result = auto.result || { decisions: [], counts: {} };
-    renderApplyResults(result, autoBanner(state, message, []));
+    let banner = autoBanner(state, message, []);
+    // The agent's Stop: its own Stopped card, as on any other site.
+    if (agentDriven && state === 'stopped' && agentStopRequested && agentView) {
+      currentView = 'agent';
+      drawAgent();
+      globalStatus.textContent = '';
+      return;
+    }
+    if (agentDriven) {
+      // The Review page's own answers (usually none) join the earlier pages'
+      // before the worker is told it is done; its reply carries them all.
+      if (state === 'done' && auto.result) await sendPage(auto.result);
+      await agentSync({ kind: state === 'done' ? 'final' : 'stopped' });
+      if (state === 'done') banner = agentDoneExtras(banner);
+    }
+    renderApplyResults(result, banner);
     globalStatus.className = 'tcv-status-text tcv-ok';
     globalStatus.textContent = state === 'done' ? '✓ Ready to submit — review and click Submit' : '';
   }
@@ -3461,6 +3726,66 @@
       && currentView !== 'running' && currentView !== 'results';
   }
 
+  // ── the agent's one-time access (src/agent/access.js, grant.html) ──
+  let agentAccessWait = null;   // the start that waits for the Allow window: its opts
+
+  const ACCESS_CARD = {
+    asked: {
+      title: 'Allow the agent to follow your application',
+      msg: 'The application moves from here to the company’s own careers site. Chrome needs your OK once, so the agent can work there: click Allow in the TailorCV window that opened.',
+      primary: 'Open the window again', secondary: 'Cancel',
+    },
+    granted: {
+      title: 'Allowed',
+      msg: 'The agent can now follow your applications from site to site. You won’t be asked again.',
+      primary: 'Start the agent ▸', secondary: 'Cancel',
+    },
+    refused: {
+      title: 'Not allowed',
+      msg: 'Without it the agent can’t follow the application onto the company’s site. Autofill still works here and on the major job sites.',
+      primary: 'Ask again', secondary: 'Back',
+    },
+  };
+
+  /** The card while the agent waits for its one-time access: asked, granted or refused. */
+  function drawAgentAccess(state) {
+    if (!body) return;
+    const c = ACCESS_CARD[state] || ACCESS_CARD.asked;
+    currentView = 'access';
+    body.innerHTML = `
+      <div class="tcv-af-panel">
+        <div class="tcv-af-auto tcv-af-auto-${state === 'refused' ? 'stopped' : 'paused'}" id="tcvAgentAccess">
+          <div class="tcv-af-auto-title">${esc(c.title)}</div>
+          <div class="tcv-af-auto-msg">${esc(c.msg)}</div>
+          <div class="tcv-af-auto-actions">
+            <button class="tcv-btn tcv-btn-start tcv-btn-cta" id="tcvAgentAccessGo">${esc(c.primary)}</button>
+            <button class="tcv-btn tcv-btn-outline-accent" id="tcvAgentAccessBack">${esc(c.secondary)}</button>
+          </div>
+        </div>
+        <div class="tcv-af-note tcv-af-note-quiet">
+          TailorCV runs only on job pages and in the tab the agent is driving, never on other sites you visit.
+        </div>
+      </div>`;
+    body.querySelector('#tcvAgentAccessGo').addEventListener('click', () => startAgent(agentAccessWait || {}));
+    body.querySelector('#tcvAgentAccessBack').addEventListener('click', () => {
+      agentAccessWait = null;
+      if (hasForm()) renderApplyReady();
+      else if (lastJob) renderReady(lastJob);
+      else refreshFull();
+    });
+  }
+
+  /** The account menu's "every careers site" switch, to the access Chrome holds. */
+  function syncBroadSwitch(granted) {
+    const input = sb && sb.querySelector('#tcvBroadAccess');
+    if (input) input.checked = !!granted;
+  }
+
+  /** This tab's agent run is paused, waiting for the user to continue it. */
+  function agentPausedHere() {
+    return !!(AF.agent && agentView && agentView.status === 'paused');
+  }
+
   function agentHandlers() {
     return {
       onContinue: () => agentContinue(),
@@ -3470,24 +3795,120 @@
 
   function drawAgent() {
     if (!body || !agentView) return;
+    // Done on the page the last fill was on, with its form still there: the
+    // form's own results, every question editable, with the earlier pages and
+    // the step log under them — not the step log alone.
+    if (agentView.status === 'done' && lastFillOnScreen()) {
+      const banner = agentDoneExtras(Object.assign(autoBanner('done', agentView.message || '', []),
+        { onContinue: null, onStop: null }));
+      renderApplyResults(agentLastResult.result, banner);
+      return;
+    }
     currentView = 'agent';
     AF.ui.renderAgent(body, agentView, agentHandlers());
+  }
+
+  /** The last fill was on this page, and its form is still here to edit. */
+  function lastFillOnScreen() {
+    if (!agentLastResult || agentLastResult.key !== pageKey()) return false;
+    const decisions = (agentLastResult.result && agentLastResult.result.decisions) || [];
+    if (!decisions.length) return false;
+    const row = decisions[0].row;
+    if (!row) return true;   // an embedded form: its frame holds the fields
+    return !!(row.el && row.el.isConnected);
+  }
+
+  /** The finished card's extras: the job, every page's answers, the steps. */
+  function agentDoneExtras(banner) {
+    const view = agentView || {};
+    return Object.assign({}, banner, {
+      job: view.job || null,
+      pages: view.pages || [],
+      steps: view.steps || [],
+      currentKey: pageKey(),
+    });
   }
 
   function agentEmit(evt) {
     return sendMessage(Object.assign({ type: 'AGENT_EVENT' }, evt));
   }
 
-  function agentContinue() {
+  // ── every page's answers, for the finished screen ──
+  // A page's answers live in this script, which a multi-page form's next page
+  // destroys. Each filled page is handed to the agent's worker, which keeps it
+  // with the run (policy.keepPage); at "done" the panel lists them all, the page
+  // on screen in full and the earlier ones read-only.
+  let agentLastResult = null;   // { key, result }: this page's last fill
+
+  /** This page as the worker keys it (policy.stepKey): its path and its step. */
+  function pageKey() {
+    return `${location.origin}${location.pathname}#${stepKey()}`;
+  }
+
+  /** What to call this page: Workday's step, else the form's own heading. */
+  function pageTitle() {
+    // Workday's active step reads "current step 2 of 5 Application Questions".
+    const marker = stepMarker().replace(/^current\s+step\s+\d+\s+of\s+\d+\s*/i, '').trim();
+    if (marker && !/^page \d+$/i.test(marker)) return marker;
+    const text = el => (el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+    try {
+      for (const scope of [applyForm && applyForm.root, document]) {
+        if (!scope || !scope.querySelectorAll) continue;
+        for (const h of scope.querySelectorAll('h1, h2, h3')) {
+          if (h.closest('#tailorcv-sidebar')) continue;
+          if (h.getAttribute('data-automation-id') === 'jobTitleHeading') continue;
+          if (text(h)) return text(h);
+        }
+      }
+    } catch (e) { /* no heading */ }
+    return '';
+  }
+
+  /** Hand this page's answers to the worker. Never fails the run. */
+  async function sendPage(result) {
+    if (!result || !AF || !AF.pageRecord) return;
+    const key = pageKey();
+    agentLastResult = { key, result };
+    try {
+      await agentEmit({ kind: 'page_answers', page: AF.pageRecord(result.decisions || [], { key, title: pageTitle() }) });
+    } catch (e) {
+      console.warn('[TailorCV] could not keep this page\'s answers —', e && e.message);
+    }
+  }
+
+  async function agentContinue() {
     agentStopRequested = false;
+    // Answers typed in the panel during the pause changed this page's
+    // decisions in place: sent again while the run is still paused.
+    if (agentLastResult && agentLastResult.key === pageKey() && !(auto && auto.active)) {
+      await sendPage(agentLastResult.result);
+    }
     return sendMessage({ type: 'AGENT_CONTINUE' });
   }
 
-  function agentStop() {
+  async function agentStop() {
+    const fillShown = currentView === 'running';
+    haltAgentFill();
+    const res = await sendMessage({ type: 'AGENT_STOP' });
+    if (res && res.data) agentView = res.data;
+    // Pressed on the fill's progress screen, which holds the panel against the
+    // worker's redraws: the run is over, so its Stopped card takes it now. A
+    // pause's results stay: they list what went in. Already on the agent's card
+    // (Workday's loop drew it as it stopped): redrawn with the worker's word.
+    if ((fillShown || currentView === 'agent') && agentView) {
+      currentView = 'agent';
+      drawAgent();
+    }
+    return res;
+  }
+
+  /** The agent's fill on this page stops at its next stage (run.js stopRequested). */
+  function haltAgentFill() {
     agentStopRequested = true;
+    if (AF.requestStop) AF.requestStop();
+    if (agentFilling && applyFrame) toFrame({ type: 'AF_FRAME_STOP' }).catch(() => {});
     AF.agent.useFormRoot(null);
     if (auto && auto.active) stopAutoApply();
-    return sendMessage({ type: 'AGENT_STOP' });
   }
 
   /** The LinkedIn posting a URL shows: ?currentJobId= on a list, /jobs/view/<id> alone. */
@@ -3559,6 +3980,17 @@
 
   async function startAgent(opts) {
     if (!AF || !AF.agent || applyBusy) return;
+    // The agent follows the application onto sites the install did not grant
+    // (the company's careers site, its ATS): asked for once, before anything
+    // is pressed, or the Apply below would open a site it cannot follow. Still
+    // inside the person's click: Chrome's activation outlasts this short wait.
+    const access = await sendMessage({ type: 'AGENT_ACCESS' });
+    if (access && access.data && !access.data.granted) {
+      agentAccessWait = opts || {};
+      drawAgentAccess('asked');
+      return;
+    }
+    agentAccessWait = null;
     const fromPosting = !!(opts && opts.fromPosting) && !hasForm();
     let clicked = null;
     let fp = '';
@@ -3580,6 +4012,10 @@
       }
       if (lastJob) rememberPosting(lastJob, clicked && clicked.url ? [clicked.url] : undefined);
     }
+    // With "Apply with tailored resume" on, tailoring starts now and runs while
+    // the agent clicks Apply, signs up and fills the profile; the upload waits
+    // for it only if it isn't done by then.
+    tailorAheadForAgent(clicked && clicked.url);
     agentStopRequested = false;
     const job = agentJob();
     agentView = { status: 'running', message: 'Starting…', steps: [], blockers: [],
@@ -3620,7 +4056,7 @@
         return;
       }
       agentDriven = false;
-      const result = await runAutofill({ auto: true, agent: true, frame: formId === 'frame' });
+      const result = await runAutofill({ auto: true, agent: true, resumePass: true, frame: formId === 'frame' });
       if (agentStopRequested) return;
       if (result.error) {
         if (result.error === 'no_form' || result.error === 'no_fields') {
@@ -3631,24 +4067,14 @@
         return;
       }
       const decisions = result.decisions || [];
-      let blockers = AF.pageBlockers(decisions);
-      // Required questions nothing answered get one pass from the resume, as in
-      // auto-apply's loop. Only on live decisions: a framed form's are copies.
-      if (blockers.length && decisions.length && decisions[0].row) {
-        applyBusy = true;
-        currentView = 'running';
-        AF.ui.renderRunning(body, 'Answering the required questions left…', null);
-        try {
-          const ctx = await ensureApplyContext();
-          const forced = await AF.forceAnswers(Object.assign({}, ctx, jobContext()), decisions);
-          if (forced && forced.error) console.warn('[TailorCV] agent: forced answers failed —', forced.error);
-        } catch (err) {
-          console.warn('[TailorCV] agent: forced answers failed —', err && err.message);
-        } finally {
-          applyBusy = false;
-        }
-        blockers = AF.pageBlockers(decisions);
-      }
+      // The run already made the resume pass (runCtx.resumePass), in this
+      // frame or the form's. An embedded form's decisions are copies with no
+      // element to read, so its frame sends its blockers along.
+      const framed = decisions.length > 0 && !decisions[0].row;
+      const blockers = framed
+        ? (result.blockers || []).map(b => ({ label: b.label, reason: b.reason, decision: decisions[b.index] }))
+        : AF.pageBlockers(decisions);
+      await sendPage(result);
       if (agentStopRequested) return;
       if (blockers.length) {
         const message = 'Fill these in — here or on the page — then continue.';
@@ -3657,7 +4083,9 @@
           onContinue: () => agentContinue(),
           onStop: () => agentStop(),
         });
-        agentEmit({ kind: 'paused', message, blockers: blockers.map(b => b.label) });
+        // agentSync, not agentEmit: the panel must know the run is paused, so
+        // the form's next page offers "Continue with agent" (agentPaused).
+        await agentSync({ kind: 'paused', message, blockers: blockers.map(b => b.label) });
         return;
       }
       const counts = result.counts || {};
@@ -3714,12 +4142,15 @@
         agentFill(msg.formId || '');
         return { started: true };
       case 'AGENT_STOP_FILL':
-        agentStopRequested = true;
-        AF.agent.useFormRoot(null);
-        if (auto && auto.active) stopAutoApply();
+        haltAgentFill();
         return { ok: true };
       case 'AGENT_RENDER':
         await renderAgentView(msg.run);
+        return { ok: true };
+      case 'AGENT_ACCESS_RESULT':
+        // The Allow window's answer: the start waiting for it can go on.
+        if (agentAccessWait) drawAgentAccess(msg.granted ? 'granted' : 'refused');
+        syncBroadSwitch(!!msg.granted);
         return { ok: true };
       default:
         return null;
@@ -3954,6 +4385,7 @@
     accountBtn.textContent = email.trim().charAt(0).toUpperCase() || '?';
     accountBtn.classList.add('tcv-visible');
     setAutoSkillsSwitch(!!profileRes.data.auto_add_skills);
+    profileOnboarded = profileRes.data.onboarded !== false;
     if (typeof window.__tcvIdentify === 'function') window.__tcvIdentify(profileRes.data.id);
 
     // Login confirmed: let the lock finish unlocking (green tick) while the

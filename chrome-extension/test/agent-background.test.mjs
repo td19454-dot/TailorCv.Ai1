@@ -71,7 +71,8 @@ function loadBundle(env) {
   const ctx = {
     // The loop's page-drawing waits, shortened: real ones are 15 s and 2 min.
     self: { __TCV_ENV: { BASE_URL: 'http://test' },
-            __TCV_AGENT_TIMING: { READ_MS: 300, LOAD_WAIT_MS: 2500, LOADING_RECHECK_MS: 500, LOADING_WATCH_MS: 20000 } },
+            __TCV_AGENT_TIMING: { READ_MS: 300, LOAD_WAIT_MS: 2500, LOADING_RECHECK_MS: 500, LOADING_WATCH_MS: 20000,
+                                  INJECT_SETTLE_MS: 20 } },
     chrome: env.chrome,
     fetch: env.fetch,
     setTimeout, clearTimeout, console, URL, Date, JSON, Promise,
@@ -334,6 +335,38 @@ test('a Workday / Oracle hand-off that pauses and resumes is reported as such �
   res = await agent.handleMessage({ type: 'AGENT_EVENT', kind: 'final' }, { tab: { id: 19 } });
   eq(res.data.status, 'done');
   eq(env.calls, 0, 'no model call: Oracle\'s own loop drove it');
+});
+
+test('every filled page\'s answers are kept with the run, and shown only once it is done', async () => {
+  const WD = snap({ url: 'https://pwc.wd3.myworkdayjobs.com/en-US/Global_Experienced_Careers/job/1/apply',
+    form: { present: true, fieldCount: 6, ats: 'workday', certain: true },
+    forms: [{ id: 'f1', heading: 'My Information', fieldCount: 6, pipeline: true }] });
+  const pages = {};
+  const env = fakeChrome(pages, []);
+  const agent = loadBundle(env);
+  pages[21] = fakePage([WD], {});
+  const tab = { tab: { id: 21 } };
+  await agent.handleMessage({ type: 'AGENT_START', job: { role: 'Analyst', company: 'PwC' } }, tab);
+  await waitFor(() => env.store['tcv_agent:21'].status === 'filling', 8000, 'filling');
+  const page = (key, title, rows) => ({ type: 'AGENT_EVENT', kind: 'page_answers', page: { key, title, rows } });
+  const row = (label, value, action, source) => ({ label, value, action: action || 'fill', source: source || 'profile', reason: '' });
+
+  let res = await agent.handleMessage(page('wd#My Information', 'My Information', [row('Legal Name', 'Ada Lovelace')]), tab);
+  deepEq(res.data.pages, [], 'mid-run renders carry no answers');
+  await agent.handleMessage(page('wd#Application Questions', 'Application Questions',
+    [row('Notice period', '30 days', 'suggest', 'ai')]), tab);
+  // The same page again (a refill): replaced, not added.
+  await agent.handleMessage(page('wd#My Information', 'My Information',
+    [row('Legal Name', 'Ada Lovelace'), row('Phone', '+91 9876543210')]), tab);
+  // Nothing to keep: a page with no answers.
+  await agent.handleMessage(page('wd#Review', 'Review', []), tab);
+  const kept = env.store['tcv_agent:21'].pages;
+  deepEq(kept.map(p => [p.key, p.rows.length]), [['wd#My Information', 2], ['wd#Application Questions', 1]]);
+
+  res = await agent.handleMessage({ type: 'AGENT_EVENT', kind: 'final' }, tab);
+  eq(res.data.status, 'done');
+  deepEq(res.data.pages.map(p => p.title), ['My Information', 'Application Questions'], 'the done view lists every page, oldest first');
+  eq(res.data.pages[1].rows[0].source, 'ai');
 });
 
 test('closing the tab drops the run', async () => {
@@ -609,6 +642,115 @@ test('a Next that never changes the page is still noted and not pressed forever'
   ok(run.steps.some(s => /^Nothing changed after/.test(s.label)), `the dead click is in the log: ${run.steps.map(s => s.label).join(' | ')}`);
   ok(/repeat a click|didn’t change/.test(run.message), run.message);
   eq(env.sent.filter(([, type]) => type === 'AGENT_CLICK').length, 1, 'pressed once, not again on the same page');
+});
+
+// ── access: the one-time Allow, and loading TailorCV where the agent goes ──
+
+/**
+ * The access parts of Chrome the loop uses (src/agent/access.js): optional
+ * permissions, script loading, the Allow window. `pages` lose their script on a
+ * new document (delete pages[n]); executeScript puts it back.
+ */
+function withAccess(env, pages, granted) {
+  const access = { granted, windows: [], injected: [], registered: [] };
+  const c = env.chrome;
+  c.permissions = {
+    contains: async () => access.granted,
+    remove: async () => { access.granted = false; return true; },
+    onAdded: listeners(), onRemoved: listeners(),
+  };
+  c.scripting = {
+    executeScript: async ({ target, files, func }) => {
+      access.injected.push({ tabId: target.tabId, allFrames: !!target.allFrames, frameIds: target.frameIds || null,
+                             files: files || [], func: !!func });
+      if (access.restore && access.restore[target.tabId] && files && files.includes('content.js')) {
+        pages[target.tabId] = access.restore[target.tabId];
+      }
+      return [];
+    },
+    registerContentScripts: async (list) => { access.registered.push(...list); },
+    unregisterContentScripts: async ({ ids }) => { access.registered = access.registered.filter(s => !ids.includes(s.id)); },
+    getRegisteredContentScripts: async ({ ids }) => access.registered.filter(s => ids.includes(s.id)),
+  };
+  c.windows = { create: async (o) => { access.windows.push(o.url); return { id: 9 }; } };
+  c.runtime = { getURL: path => `chrome-extension://tcv/${path}` };
+  c.webNavigation.onDOMContentLoaded = listeners();
+  c.webNavigation.onCompleted = listeners();
+  return access;
+}
+
+test('access: the agent asks for it once, from the Allow window, and the asking tab hears the answer', async () => {
+  const pages = { 1: fakePage([snap({})], {}) };
+  const env = fakeChrome(pages, []);
+  const access = withAccess(env, pages, false);
+  const agent = loadBundle(env);
+  const asked = await agent.handleMessage({ type: 'AGENT_ACCESS' }, { tab: { id: 1 } });
+  eq(asked.data.granted, false);
+  deepEq(access.windows, ['chrome-extension://tcv/grant.html?tab=1'], 'the Allow window, naming the tab');
+  eq(access.registered.length, 0, 'nothing loads on job pages before Allow');
+  access.granted = true;                                   // the person clicked Allow, Chrome confirmed
+  const answer = await agent.handleMessage({ type: 'AGENT_GRANTED', tabId: 1, granted: true }, {});
+  eq(answer.data.granted, true);
+  ok(env.sent.some(([t, type]) => t === 1 && type === 'AGENT_ACCESS_RESULT'), 'the tab that asked is told');
+  deepEq(access.registered.map(r => r.id).sort(), ['tcv-job-frames', 'tcv-job-pages'], 'job pages of any site, from now on');
+  ok(access.registered.every(r => r.excludeMatches.includes('https://*.linkedin.com/*')), 'not where the manifest already loads it');
+  const again = await agent.handleMessage({ type: 'AGENT_ACCESS' }, { tab: { id: 1 } });
+  eq(again.data.granted, true);
+  eq(access.windows.length, 1, 'never asked twice');
+  // Taken back from the account menu: the job-page loading goes with it.
+  await agent.handleMessage({ type: 'AGENT_ACCESS_REMOVE' }, { tab: { id: 1 } });
+  eq(access.registered.length, 0);
+});
+
+/** A run in tab 2, paused (the model said wait): something for the loader to follow. */
+async function runInTab2(granted) {
+  const pages = { 2: fakePage([snap({})], {}) };
+  const env = fakeChrome(pages, [{ page: 'other', forms: {}, action: 'wait_for_user', reason: 'Stop.' }]);
+  const access = withAccess(env, pages, granted);
+  const agent = loadBundle(env);
+  await agent.handleMessage({ type: 'AGENT_START', job: { role: 'Engineer', company: 'Wipro' } }, { tab: { id: 2 } });
+  await waitFor(() => env.store['tcv_agent:2'] && env.store['tcv_agent:2'].status === 'paused', 5000, 'the pause');
+  access.injected.length = 0;
+  return { pages, env, access, agent };
+}
+
+test('access: the agent loads TailorCV in the tab it drives on any site, and in no other tab', async () => {
+  const { pages, env, access } = await runInTab2(true);
+  // A new document on the company's careers site: no script there yet.
+  access.restore = { 2: pages[2] };
+  delete pages[2];
+  await env.chrome.webNavigation.onDOMContentLoaded.fire({ tabId: 2, frameId: 0, url: 'https://wipro-limited.contactrh.com/jobs/3172' });
+  deepEq(access.injected.map(i => [i.tabId, i.allFrames, i.files.join(',')]), [
+    [2, true, 'autofill.bundle.js'],
+    [2, false, 'env.js,analytics.bundle.js,styles.bundle.js,jobsource.js,content.js'],
+  ], 'the filler in every frame, then the panel in the top frame, in the manifest\'s order');
+  // Loaded already (Chrome's job-page loading got there first): not again.
+  access.injected.length = 0;
+  await env.chrome.webNavigation.onDOMContentLoaded.fire({ tabId: 2, frameId: 0, url: 'https://wipro-limited.contactrh.com/jobs/3172' });
+  eq(access.injected.length, 0, 'a page that answers is left alone');
+  // An embedded form's frame in that tab gets the filler.
+  await env.chrome.webNavigation.onDOMContentLoaded.fire({ tabId: 2, frameId: 7, url: 'https://forms.contactrh.com/apply/1' });
+  deepEq(access.injected.map(i => [i.tabId, (i.frameIds || []).join(','), i.files.join(',')]), [[2, '7', 'autofill.bundle.js']]);
+  // A listed site is the manifest's to load, and another tab is never touched.
+  access.injected.length = 0;
+  delete pages[2];
+  await env.chrome.webNavigation.onDOMContentLoaded.fire({ tabId: 2, frameId: 0, url: 'https://career55.sapsf.eu/careers?company=wipro' });
+  await env.chrome.webNavigation.onDOMContentLoaded.fire({ tabId: 5, frameId: 0, url: 'https://www.youtube.com/watch?v=1' });
+  await env.chrome.webNavigation.onDOMContentLoaded.fire({ tabId: 6, frameId: 0, url: 'https://careers.acme.com/jobs/1' });
+  eq(access.injected.length, 0, `nothing loaded: ${JSON.stringify(access.injected)}`);
+});
+
+test('access: taken away mid-run, the run pauses there and the Allow window opens', async () => {
+  const { pages, env, access } = await runInTab2(false);
+  env.store['tcv_agent:2'].status = 'running';             // moving on when the page changed
+  delete pages[2];
+  await env.chrome.webNavigation.onDOMContentLoaded.fire({ tabId: 2, frameId: 0, url: 'https://wipro-limited.contactrh.com/jobs/3172' });
+  const run = env.store['tcv_agent:2'];
+  eq(run.status, 'paused');
+  eq(run.pauseKind, 'access');
+  ok(/needs access to wipro-limited\.contactrh\.com/.test(run.message), run.message);
+  deepEq(access.windows, ['chrome-extension://tcv/grant.html?tab=2']);
+  eq(access.injected.length, 0, 'nothing can be loaded without it');
 });
 
 await run('agent background');

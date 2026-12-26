@@ -47,9 +47,13 @@ import {
   matchSensitiveKey,
   isoMonth,
   isoYear,
+  namesPhone,
+  wantsNationalNumber,
+  phoneFits,
 } from './match.js';
 import { countryOf, countryOption, countryShare, countryShapes, countryNamedIn } from './countries.js';
 import { pickSaved, pickSavedVariant } from './saved.js';
+import { salaryForField } from './salary.js';
 
 export const AUTOFILL_MIN = 0.8;
 export const SUGGEST_MIN = 0.5;
@@ -393,6 +397,11 @@ export function decide(rows, ctx, server, state) {
       if (!stored) {
         const fromSaved = savedDemographic();
         if (fromSaved) return fromSaved;
+        // A current salary not on the profile yet: still answered here, with an
+        // answer box (CBRE, Nov 2026) — the profile only saves typing it again.
+        if (entry && entry.key === 'current_salary') {
+          return done(d, ASK, '', '', 0, 'add your current salary to your profile, or type it here');
+        }
         // Only point at the profile when the profile has a place for it.
         // Clearance and criminal-history questions don't: they are worded too
         // differently per employer to hold one stored answer, so the person
@@ -417,6 +426,14 @@ export function decide(rows, ctx, server, state) {
       // Yes / No, so it went back to the person on every Greenhouse form.
       let key = entry ? entry.key : '';
       let answer = stored;
+      // Salary: the stored currency + amount + period, shaped for this field —
+      // a number, a range option, or spelled out — or the person's to answer
+      // when only a conversion would fit (see salary.js).
+      if (key === 'expected_salary' || key === 'current_salary') {
+        const shaped = salaryForField(stored, row);
+        if (shaped && shaped.ask) return done(d, ASK, '', '', 0, shaped.ask);
+        if (shaped) answer = shaped.value;
+      }
       if (key === 'race_ethnicity' && isHispanicYesNoQuestion(row.label)) {
         const yesNo = hispanicYesNo(stored);
         if (yesNo === null) {
@@ -579,7 +596,8 @@ export function decide(rows, ctx, server, state) {
       // type: "2" typed hides "1-3 Years". Opened and read whole, then the band
       // holding the years is chosen (experienceBand; IDfy, Dec 2026).
       if (entry.key === 'years_of_experience' && row.kind === 'combobox') {
-        d.readFirst = { key: 'years_of_experience', stored: raw };
+        // The question goes too: a Yes / No list is answered against its number.
+        d.readFirst = { key: 'years_of_experience', stored: raw, label: row.label };
       }
       // Workday's "Type to Add Skills": one search-and-tick per skill, so the
       // profile's comma-joined skills go as a list. Sent whole, the string
@@ -628,6 +646,9 @@ export function decide(rows, ctx, server, state) {
     // the model is never asked.
     if (entry && !storedValue && !PROSE_KEYS.has(entry.key)) {
       d.knownEmpty = true;
+      // The profile box this field reads: an answer the person types here also
+      // fills that box, if the server keeps it (profile_page.write_back_answers).
+      d.profileKey = entry.key;
       const recalled = answered[String(row.serverIndex != null ? row.serverIndex : position)];
       if (recalled && recalled.source === 'saved_answer' && String(recalled.value || '').trim()) {
         const value = coerce(recalled.value, row);
@@ -2411,15 +2432,26 @@ export function coerce(value, row) {
   }
 
   const hints = row.hints || {};
+  // A box that asks only for a year takes only the year. Greenhouse's Education
+  // "End date year" is a number input; "date" in its label made the model's
+  // "2027" into "01/01/2027", which the box refused (Databricks, Dec 2026).
+  if (hints.type !== 'date' && hints.type !== 'month' && yearOnlyField(row)) {
+    return (text.match(/\b(19|20)\d{2}\b/) || [])[0] || null;
+  }
   if (hints.type === 'date' || hints.type === 'month' || looksLikeDateField(row)) {
     // "Immediately" in a field that only takes a date: today.
     const shaped = formatDateForField(IMMEDIATELY_RE.test(text) ? todayIso() : text, hints);
     return shaped || null;   // unparseable: ask rather than write nonsense
   }
-  if (hints.type === 'tel' || /phone|mobile|contact number/i.test(row.label || '')) {
+  if (hints.type === 'tel' || /phone|mobile|contact number/i.test(row.label || '') || namesPhone(row.label)) {
     return shapePhone(text, row);
   }
   if (hints.type === 'number') {
+    // A phone number with its dial code, in a box that takes digits only: the
+    // national number. Stripped to digits it was "918240044652" — the dial
+    // code run into the number.
+    const ph = /^\s*\+/.test(text) ? splitPhone(text.trim()) : null;
+    if (ph && ph.dialCode && ph.national.length >= 6) return ph.national;
     const numeric = text.replace(/[^\d.]/g, '');
     return numeric || null;
   }
@@ -2448,6 +2480,22 @@ function declineFallback(text, options) {
   if (!looksLikeDecline(text)) return null;
   const found = findDeclineOption(options);
   return found == null ? null : (typeof found === 'string' ? found : found.label);
+}
+
+/**
+ * A typed box that asks for a year alone: a number box about a year, a "YYYY"
+ * placeholder, or a label naming "year" (not "years") and no month or day.
+ */
+export function yearOnlyField(row) {
+  const hints = row.hints || {};
+  const label = String(row.label || '');
+  const placeholder = String(hints.placeholder || '');
+  // A shape with a day or month in it is a date, whatever the label says:
+  // Deloitte's "Year of Award of Fellowship" is a MM/dd/yyyy picker (Oct 2026).
+  if (/\b(dd?|mm?|month|day)\b/i.test(`${placeholder} ${hints.format || ''} ${hints.pattern || ''}`)) return false;
+  if (/^\s*yyyy\s*$/i.test(placeholder)) return true;
+  if (hints.type === 'number' && /\byear\b/i.test(`${label} ${placeholder}`)) return true;
+  return /\byear\b/i.test(label) && !/\b(month|day|dd|mm)\b/i.test(label);
 }
 
 function looksLikeDateField(row) {
@@ -2494,6 +2542,9 @@ function pickFromOptions(text, row, options) {
   if (row.candidateKey === 'years_of_experience') {
     const band = experienceBand(text, options);
     if (band !== undefined) return band;
+    // Yes / No: the years against the number the question names, or nothing.
+    const yn = yearsYesNo(text, row.label, options);
+    if (yn !== undefined) return yn;
   }
   // A country, against a list of countries: exactly that country or none —
   // never "British Indian Ocean Territory" for "Indian".
@@ -2552,6 +2603,51 @@ export function experienceBand(text, options) {
   return null;
 }
 
+/**
+ * "Do you have a minimum of 3 years experience?" [Yes] [No], from the profile's
+ * years: Yes when they meet the number the question names, else No.
+ *
+ * undefined: the options are not one Yes and one No, or the years hold no
+ * number — the ordinary matching decides. null: a Yes / No whose question names
+ * no number of years ("Do you have relevant experience?") — not the profile's to
+ * answer. Before this the years were matched to Yes / No as words: a stored "1"
+ * read as "true" and pressed Yes on "minimum of 3 years", and every other number
+ * fell to No, 5 years included (Protegrity on Ashby, Dec 2026).
+ */
+export function yearsYesNo(text, label, options) {
+  const yes = options.filter(o => /^\s*yes\b/i.test(String(o)));
+  const no = options.filter(o => /^\s*no\b/i.test(String(o)));
+  if (yes.length !== 1 || no.length !== 1) return undefined;
+  const m = String(text || '').match(/\d+(?:\.\d+)?/);
+  if (!m) return undefined;
+  const years = parseFloat(m[0]);
+  const need = yearsAsked(label);
+  if (!need) return null;
+  const meets = need.op === 'gte' ? years >= need.n
+    : need.op === 'gt' ? years > need.n
+      : need.op === 'lt' ? years < need.n
+        : years <= need.n;
+  return meets ? yes[0] : no[0];
+}
+
+/** The years a question asks about and how: {n, op} for "minimum of 3 years", "3+ years", "more than 5 years"…; else null. */
+export function yearsAsked(label) {
+  const t = String(label || '').toLowerCase();
+  const N = '(\\d+(?:\\.\\d+)?)';
+  const YRS = '\\s*(?:years?|yrs?)';
+  const near = new RegExp(`${N}\\s*\\+?\\s*(?:\\+|or more|and above|or above|plus)?${YRS}|${N}\\s*\\+`);
+  if (!near.test(t)) return null;
+  let m;
+  if ((m = t.match(new RegExp(`${N}\\s*\\+`)))) return { n: +m[1], op: 'gte' };             // "3+ years", "more than 3+"
+  if ((m = t.match(new RegExp(`${N}${YRS}?\\s*(?:or more|and above|or above|plus)`)))) return { n: +m[1], op: 'gte' };
+  if ((m = t.match(new RegExp(`(?:minimum of|minimum|min\\.?|at least)\\s*${N}`)))) return { n: +m[1], op: 'gte' };
+  if ((m = t.match(new RegExp(`(?:no more than|not more than|at most|up to|maximum of|max\\.?)\\s*${N}`)))) return { n: +m[1], op: 'lte' };
+  if ((m = t.match(new RegExp(`(?:more than|over|greater than|above|in excess of|exceeding)\\s*${N}`)))) return { n: +m[1], op: 'gt' };
+  if ((m = t.match(new RegExp(`(?:less than|fewer than|under|below)\\s*${N}`)))) return { n: +m[1], op: 'lt' };
+  if ((m = t.match(new RegExp(`${N}${YRS}`)))) return { n: +m[1], op: 'gte' };              // "Do you have 3 years of experience?"
+  return null;
+}
+
 /** "1-3 Years" -> {lo: 1, hi: 3}; "10+ Years", "Less than 1 year", "Fresher"; else null. */
 function yearBand(option) {
   const o = String(option || '').toLowerCase();
@@ -2598,6 +2694,9 @@ function coerceChoice(text, row) {
   if (row.candidateKey) {
     const picked = pickFromOptions(text, row, options);
     if (picked != null || guardedKey(row.candidateKey)) return picked;
+    // Years against Yes / No were settled by yearsYesNo — a question naming no
+    // number is not the profile's. Never the word rules below: "1" reads as true.
+    if (row.candidateKey === 'years_of_experience' && yearsYesNo(text, row.label, options) !== undefined) return null;
   }
   const match = bestOptionMatch(text, options);
   if (match) return typeof match === 'string' ? match : match.label;
@@ -2608,11 +2707,19 @@ function coerceChoice(text, row) {
   return found || null;
 }
 
-function shapePhone(text, row) {
+export function shapePhone(text, row) {
   const parts = splitPhone(text);
-  // A separate country-code control next to this input means the number box
-  // wants the national part only; otherwise it wants the whole thing.
-  return row.hasCountryWidget ? (parts.national || text) : (parts.e164 || text);
+  // No dial code to split off (or only the code itself): as stored.
+  if (!parts.dialCode || !parts.national) return parts.e164 || text;
+  // A separate country-code control next to this input, or a box that takes no
+  // "+" (a number-only WhatsApp box) or says "without country code": the
+  // national number alone.
+  if (row.hasCountryWidget || wantsNationalNumber(row)) return parts.national;
+  // Otherwise the whole number, written as people write it: "+91 8240044652"
+  // (the person's choice, Dec 2026). Run together when the box's maxlength or
+  // pattern has no room for the space.
+  const spaced = `${parts.dialCode} ${parts.national}`;
+  return phoneFits(spaced, row.hints) ? spaced : parts.e164;
 }
 
 // ── what to send to the server ───────────────────────────────
