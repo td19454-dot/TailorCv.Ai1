@@ -2855,7 +2855,7 @@ what when where which who will with would you your now future
         ).map(text).filter((t) => t && t.length <= 60);
         named = texts.find((t) => documentSlotFor(t)) || "";
         if (!named) {
-          named = Array.from(n.querySelectorAll("span, p, strong")).map(text).filter((t) => t && t.length <= 60).find((t) => documentSlotFor(t)) || "";
+          named = Array.from(n.querySelectorAll("span, p, strong")).filter((e) => !(e.closest && e.closest('[class*="description" i]'))).map(text).filter((t) => t && t.length <= 60).find((t) => documentSlotFor(t)) || "";
         }
         if (!named && depth === 0) named = texts.find((t) => !UPLOAD_ACTION_RE.test(t)) || "";
       } catch (e) {
@@ -9873,6 +9873,7 @@ ${lines.join("\n")}`;
     if (rerun) rerun.addEventListener("click", () => handlers.onFill());
     bindLink(body, "#tcvAfEditProfile", handlers.onOpenProfile);
     if (decisions.length && decisions[0].row) highlight(decisions);
+    offerToRemember(body, result, handlers);
   }
   function autoBannerHtml(auto, decisions, still) {
     if (!auto) return "";
@@ -10064,6 +10065,44 @@ ${lines.join("\n")}`;
         }
       });
     }
+  }
+  function offerToRemember(body, result, handlers) {
+    const decisions = result.decisions || [];
+    const local = !!(decisions.length && decisions[0].row);
+    const learnable = result.learnable || (local ? learnableAnswers(decisions) : []);
+    if (!learnable.length) return;
+    const host = body.querySelector("#tcvAfBody");
+    if (!host) return;
+    const box = globalThis.document.createElement("div");
+    box.className = "tcv-af-group";
+    box.innerHTML = `
+    <div class="tcv-af-group-title">Remember for next time \xB7 ${learnable.length}</div>
+    <div class="tcv-af-row">
+      <div class="tcv-af-row-src">
+        You answered ${learnable.length} question${learnable.length === 1 ? "" : "s"} we
+        didn't have. Save ${learnable.length === 1 ? "it" : "them"} for future applications?
+      </div>
+      <div class="tcv-af-row-value">${learnable.map((l) => esc(truncate2(l.question, 70))).join("<br>")}</div>
+      <button class="tcv-btn tcv-btn-outline" id="tcvAfRemember">Save ${learnable.length === 1 ? "answer" : "answers"}</button>
+    </div>`;
+    host.appendChild(box);
+    const btn = box.querySelector("#tcvAfRemember");
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      btn.textContent = "Saving\u2026";
+      const res = !local && handlers && handlers.onRemember ? await handlers.onRemember(learnable) : await rememberAnswers(learnable);
+      if (res && res.saved) {
+        const toProfile = (res.profile_filled || []).length;
+        btn.textContent = `\u2713 Saved ${res.saved}` + (toProfile ? ` \xB7 ${toProfile} to your profile` : "");
+        return;
+      }
+      btn.textContent = "Could not save";
+      const why = res && res.error ? res.error : res && res.rejected ? "We don't store answers to sensitive questions \u2014 set these in your profile." : "Nothing was saved.";
+      const note2 = globalThis.document.createElement("div");
+      note2.className = "tcv-af-row-src";
+      note2.textContent = why;
+      btn.after(note2);
+    });
   }
   var SCAN_DOC = `<div class="tcv-af-doc" role="progressbar" aria-label="Scanning">
   <i class="tcv-af-doc-h"></i>

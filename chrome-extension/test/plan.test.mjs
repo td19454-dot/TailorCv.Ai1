@@ -1082,10 +1082,10 @@ test('degree dropdowns are read once, never searched by typing each spelling', (
   eq(d.readFirst && d.readFirst.key, 'degree');
 });
 
-test('skills split into one search each: trimmed, unique, capped at 10', () => {
+test('skills split into one search each: trimmed, unique, capped at 25', () => {
   deepEq(p.splitSkills(' Python, SQL;Machine Learning | python\nDocker '),
          ['Python', 'SQL', 'Machine Learning', 'Docker']);
-  eq(p.splitSkills(Array.from({ length: 14 }, (_, i) => `Skill ${i}`).join(', ')).length, 10);
+  eq(p.splitSkills(Array.from({ length: 30 }, (_, i) => `Skill ${i}`).join(', ')).length, 25);
 });
 
 test('Workday\'s "Type to Add Skills" plans the profile skills as a list', () => {

@@ -96,7 +96,7 @@
 
     <div class="policy-hero">
         <h1>Privacy Policy</h1>
-        <p class="effective-date">Effective Date: May 1, 2026 &nbsp;|&nbsp; Last Updated: July 14, 2026</p>
+        <p class="effective-date">Effective Date: May 1, 2026 &nbsp;|&nbsp; Last Updated: December 26, 2026</p>
     </div>
 
     <div class="policy-wrap">
@@ -152,14 +152,20 @@
         </div>
 
         <div class="policy-card">
-            <h2><span class="sec-num">04</span> Chrome Extension: TailorCV — AI Resume Optimizer</h2>
-            <p>Our Chrome extension tailors your resume to job postings and downloads the result. It is built to access only what it needs to do that:</p>
+            <h2><span class="sec-num">04</span> Chrome Extension: Hilsa by TailorCV</h2>
+            <p>Our Chrome extension, Hilsa, helps you apply to the job you have open: it tailors your resume and cover letter to the posting, fills in the application form from your TailorCV profile, and — if you start it — its apply agent follows the application from the job posting to the employer's careers site. You always review the application and press Submit yourself; the extension never submits an application. It is built to access only what it needs to do that:</p>
             <ul>
-                <li><strong>Page content:</strong> The extension reads only the job title, company name, and job description text from the job posting page you are actively viewing. It does not access your profile, connections, messages, or any other data on that site, and it does not read any other page you browse.</li>
+                <li><strong>Where it runs:</strong> Only on job boards and the applicant-tracking systems employers use for application forms (the fixed list shown on the Chrome Web Store), on any page where you open it by clicking the toolbar icon, and — only if you grant Chrome's optional “all sites” permission — in the one tab the apply agent is driving and on pages whose address marks them as job pages. It does not run on, read or change email, social feeds, chat, shopping or any other site you visit.</li>
+                <li><strong>Job postings:</strong> On the job page you are viewing, the extension reads the job title, company name and job description, and sends them to TailorCV's servers to tailor your resume and cover letter and to show how well your skills match. It does not read your profile, connections or messages on job sites.</li>
+                <li><strong>Application forms:</strong> When you ask it to fill an application, the extension reads the form's questions, labels and answer options. Answers come from your TailorCV profile, your resume and answers you saved earlier. For questions your profile does not cover, the questions (never your typed answers) are sent to TailorCV's servers, where an AI model suggests an answer from your resume; those suggestions are marked for your review.</li>
+                <li><strong>Sensitive answers:</strong> Salary, work authorization and sponsorship, date of birth, and voluntary self-identification (gender, race/ethnicity, veteran, disability and similar) are filled only from what you entered in your TailorCV profile. They are never sent to an AI model and never guessed; if your profile does not have one, the extension leaves the question for you.</li>
+                <li><strong>Apply agent:</strong> To move between pages, the agent reads each page's visible text, the labels of its buttons and links, and where links point, and sends that to TailorCV's servers to decide the next step. It does not read the values typed into fields for this.</li>
+                <li><strong>Passwords and verification codes:</strong> The extension never fills, reads, stores or sends passwords or one-time codes on employer sites. When a page asks for one, the agent stops and you enter it yourself.</li>
+                <li><strong>Your documents:</strong> When a form has an upload field, the extension attaches your resume or cover letter from your TailorCV account to that form, on that employer's site, at your direction. That document is then handled by the employer under its own privacy policy. Generated resumes and cover letters are also saved to your TailorCV account and can be downloaded with Chrome's download API.</li>
+                <li><strong>Answers you save:</strong> When you answer a question in the extension's panel, or choose “Save answers” for questions you answered on the page, those answers are saved to your TailorCV account so future applications can reuse them. If an answer fills an empty field of your profile (for example your city or notice period), it is added to your profile, and the panel tells you so. Sensitive answers are not added to your profile this way. You can view and delete saved answers on your profile page.</li>
                 <li><strong>Login credentials:</strong> If you log in through the extension, your email and password are sent directly to TailorCV's own servers over HTTPS — the same login endpoint used by thetailorcv.com — and are never sent to or stored by any third party.</li>
-                <li><strong>Cookies:</strong> The extension reads TailorCV's own CSRF-protection cookie so it can make authenticated requests to your account, in the same way the website does.</li>
-                <li><strong>Downloads:</strong> The extension uses Chrome's download API only to save your tailored resume PDF to your computer. Nothing is uploaded anywhere beyond generating that PDF.</li>
-                <li><strong>No selling or sharing:</strong> Job description text and any data read by the extension are used solely to generate your tailored resume and are handled under the same data practices described elsewhere in this policy — never sold or shared with third parties for advertising.</li>
+                <li><strong>Cookies and local storage:</strong> The extension reads TailorCV's own CSRF-protection cookie so it can make authenticated requests to your account, in the same way the website does. It keeps your preferences, a copy of your profile for filling forms, and the apply agent's progress in the extension's storage on your device; this is not synced or shared.</li>
+                <li><strong>No selling or sharing:</strong> Data read by the extension is used only to provide these features and is handled under the same data practices described elsewhere in this policy — including the AI processing partners named in section 03 — and is never sold or shared with third parties for advertising.</li>
             </ul>
         </div>
 
